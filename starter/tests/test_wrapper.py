@@ -1,6 +1,7 @@
 """Part 1: POST /v1/validate and GET /v1/billing, through the API, against the in-process mock provider."""
 
 import json
+import logging
 import sys
 import threading
 import time
@@ -164,7 +165,7 @@ def test_provider_timeout(wrapper, wrapper_module, monkeypatch):
 
 
 def test_unexpected_bug_still_returns_the_envelope(wrapper, wrapper_module, monkeypatch):
-    def boom(reg):
+    def boom(reg, call_id):
         raise RuntimeError("bug")
     monkeypatch.setattr(wrapper_module, "lookup", boom)
     assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
@@ -204,8 +205,9 @@ def test_billing_requires_org(wrapper, headers):
                     billed=False)
 
 
-def test_money_adds_up_exactly(wrapper):
-    for _ in range(10):  # 10 x 6.00 = 60.00; summing floats like 0.1 would drift, Decimal does not
+def test_money_adds_up_exactly(wrapper, wrapper_module, monkeypatch):
+    fake_provider(monkeypatch, wrapper_module, reply(body={"state": "DONE", "entity": None}))  # instant replies
+    for _ in range(10):  # 10 x 6.00 = 60.00 exactly: Decimal, never float
         validate(wrapper)
     assert charges(wrapper)["total"] == "60.00"
 
@@ -374,13 +376,13 @@ def test_other_body_while_in_flight_is_a_conflict_at_once(wrapper, wrapper_modul
 def test_a_crash_in_the_first_request_does_not_strand_the_waiters(wrapper, wrapper_module, monkeypatch):
     real_lookup, started, calls = wrapper_module.lookup, threading.Event(), []
 
-    def crash_first(reg):
+    def crash_first(reg, call_id):
         calls.append(reg)
         if len(calls) == 1:
             started.set()
             time.sleep(0.4)  # let the duplicate start waiting
             raise RuntimeError("bug")
-        return real_lookup(reg)
+        return real_lookup(reg, call_id)
 
     monkeypatch.setattr(wrapper_module, "lookup", crash_first)
     threads, results = run_in_parallel(wrapper, 2, json={"registration_number": PC}, headers=SUB)
@@ -388,3 +390,62 @@ def test_a_crash_in_the_first_request_does_not_strand_the_waiters(wrapper, wrapp
         thread.join(5)
     assert_envelope(results[0], http_status=502, error_code="REGISTRY_FAILURE", billed=False)
     assert_envelope(results[1], http_status=200, error_code=None, billed=True)
+
+
+# ---------------------------------------------------------------- X-Call-Id: the provider never bills us twice
+def sent_call_ids(monkeypatch, module, client, requests):
+    """Send each (number, org, submission id) to a provider that always fails, so every request reaches it
+    (failures are not replayed), and return the X-Call-Id of each provider call."""
+    seen = fake_provider(monkeypatch, module, reply(503, raw=b"down"))
+    for reg, org, submission_id in requests:
+        headers = {"X-Org-Id": org} | ({"X-Submission-Id": submission_id} if submission_id else {})
+        validate(client, reg, headers)
+    return [request.headers["X-Call-Id"] for request in seen]
+
+
+def test_call_id_is_the_same_for_the_same_lookup(wrapper, wrapper_module, monkeypatch):
+    first, repeat = sent_call_ids(monkeypatch, wrapper_module, wrapper, [(PC, "org_a", "s-1"), (PC, "org_a", "s-1")])
+    assert first == repeat
+
+
+def test_call_id_differs_per_org_number_and_submission(wrapper, wrapper_module, monkeypatch):
+    ids = sent_call_ids(monkeypatch, wrapper_module, wrapper,
+                        [(PC, "org_a", "s-1"), (PC, "org_b", "s-1"), (LLP, "org_a", "s-1"), (PC, "org_a", "s-2")])
+    assert len(set(ids)) == 4
+
+
+def test_call_id_is_random_without_a_submission_id(wrapper, wrapper_module, monkeypatch):
+    first, second = sent_call_ids(monkeypatch, wrapper_module, wrapper, [(PC, "org_a", None), (PC, "org_a", None)])
+    assert first != second
+
+
+def test_call_id_does_not_leak_our_customers_ids(wrapper, wrapper_module, monkeypatch):
+    [call_id] = sent_call_ids(monkeypatch, wrapper_module, wrapper, [(PC, "org_sorrel", "SRL-7430")])
+    assert len(call_id) == 64 and not {"org_sorrel", "SRL-7430", PC} & {call_id}
+    assert "SRL" not in call_id and "sorrel" not in call_id
+
+
+def test_repeat_after_a_lost_answer_is_not_billed_twice_by_the_provider(wrapper, provider):
+    # The provider serves and bills the lookup, but its reply arrives truncated: we return an error, no charge.
+    provider.post("/_mode/malformed")
+    assert_envelope(validate(wrapper, headers=SUB), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert usage(provider) == 1
+    # The customer repeats the submission: same X-Call-Id, so the provider replays its answer for free.
+    provider.post("/_mode/normal")
+    assert_envelope(validate(wrapper, headers=SUB), http_status=200, error_code=None, billed=True)
+    assert usage(provider) == 1 and charges(wrapper)["total"] == "6.00"
+
+
+# ---------------------------------------------------------------- logs never hold personal data
+@pytest.mark.parametrize("mode", ["normal", "outage", "malformed", "ratelimit"])
+def test_logs_hold_no_full_number_names_or_provider_body(wrapper, provider, caplog, mode):
+    caplog.set_level(logging.DEBUG)
+    provider.post(f"/_mode/{mode}")
+    validate(wrapper, PC, SUB, purpose="vendor onboarding for TANVI MARKANDE")
+    validate(wrapper, LLP, ORG)
+    validate(wrapper, "27BRKN2014PC48", ORG)  # rejected by our input check
+    logs = caplog.text
+    assert "provider_reply" in logs  # the test really captured our logs
+    for secret in (PC, LLP, "27BRKN2014PC48", "QUORVIN", "TANVI", "vendor onboarding",
+                   "HaldenCorporateData", "Please try again shortly", "HCD-"):  # last 3: provider bodies
+        assert secret not in logs, secret

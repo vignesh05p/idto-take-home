@@ -5,12 +5,14 @@ submission id (replay, conflict, or wait for the same id in flight) -> one provi
 provider answer to one of our error codes -> charge only on success -> remember successes for replays.
 """
 
+import hashlib
 import json
 import logging
 import os
 import re
 import threading
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -202,11 +204,25 @@ def map_reply(resp: httpx.Response) -> Outcome:
         return Outcome("REGISTRY_FAILURE")
 
 
-def lookup(reg: str) -> Outcome:
+def provider_call_id(org_id: str, submission_id: str | None, reg: str) -> str:
+    """The X-Call-Id we send: one value per logical lookup, so the provider never bills us twice for it.
+
+    - org_id: the provider remembers keys across our whole account; two customers may share a submission id.
+    - reg: the provider replays by key alone, so a key reused with another number would return the wrong company.
+    - hashed: our customers' ids never reach the provider. \x1f separates the parts so "a"+"bc" != "ab"+"c".
+    - no submission id: a new random key; nothing ties this request to any other.
+    """
+    if submission_id is None:
+        return uuid.uuid4().hex
+    return hashlib.sha256(f"{org_id}\x1f{submission_id}\x1f{reg}".encode()).hexdigest()
+
+
+def lookup(reg: str, call_id: str) -> Outcome:
     """One provider call. The provider's body is never logged: it can hold names and personal data."""
     started = time.monotonic()
     try:
-        resp = http.post(f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, timeout=ATTEMPT_TIMEOUT)
+        resp = http.post(f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, headers={"X-Call-Id": call_id},
+                         timeout=ATTEMPT_TIMEOUT)
     except httpx.TimeoutException:                 # before TransportError: ReadTimeout is both
         outcome, status = Outcome("REGISTRY_TIMEOUT"), "timeout"
     except httpx.TransportError:                   # connection refused or reset
@@ -228,7 +244,7 @@ def fingerprint(body: ValidateRequest, reg: str) -> str:
 def run_lookup(org_id: str, submission_id: str | None, reg: str) -> tuple[JSONResponse, dict | None]:
     """Look the number up and charge exactly when the answer is a success (found or NO_MATCH).
     Returns the response and, for a success, the result to remember for replays."""
-    outcome = lookup(reg)
+    outcome = lookup(reg, provider_call_id(org_id, submission_id, reg))
     code = outcome.error_code
     if code not in SUCCESS_CODES:
         return envelope(code, MESSAGES[code]), None
