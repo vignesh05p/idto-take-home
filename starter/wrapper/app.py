@@ -209,7 +209,8 @@ def provider_call_id(org_id: str, submission_id: str | None, reg: str) -> str:
 
     - org_id: the provider remembers keys across our whole account; two customers may share a submission id.
     - reg: the provider replays by key alone, so a key reused with another number would return the wrong company.
-    - hashed: our customers' ids never reach the provider. \x1f separates the parts so "a"+"bc" != "ab"+"c".
+    - hashed: our customers' ids never reach the provider. The parts are joined with an ASCII "unit separator"
+      character, which cannot appear in a header, so ("a", "bc") and ("ab", "c") never produce the same key.
     - no submission id: a new random key; nothing ties this request to any other.
     """
     if submission_id is None:
