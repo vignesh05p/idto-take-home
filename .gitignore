@@ -1,0 +1,10 @@
+# Local environment and editor files (repo root).
+# starter/.gitignore from the pack already covers __pycache__/, .venv/ and .pytest_cache/ inside starter/.
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+.vscode/
+.idea/
+.cursor/
+.DS_Store
