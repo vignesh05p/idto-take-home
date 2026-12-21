@@ -172,3 +172,59 @@ def test_provider_gets_only_the_number(wrapper, wrapper_module, monkeypatch):
     seen = fake_provider(monkeypatch, wrapper_module, reply(body={"state": "DONE", "entity": None}))
     validate(wrapper, " 27brkn2014pc481", purpose="vendor onboarding")
     assert json.loads(seen[0].content) == {"brn": PC}  # normalised; purpose never leaves our system
+
+
+# ---------------------------------------------------------------- billing
+def charges(client, org="org_demo"):
+    return client.get("/v1/billing", headers={"X-Org-Id": org}).json()
+
+
+def test_billing_statement_exact_shape(wrapper):
+    validate(wrapper, headers={**ORG, "X-Submission-Id": "s-1"})
+    validate(wrapper, "27BRKN2014PC310")
+    assert charges(wrapper) == {"org_id": "org_demo", "currency": "INR", "total": "12.00",
+                                "charges": [{"submission_id": "s-1", "error_code": None, "amount": "6.00"},
+                                            {"submission_id": None, "error_code": "NO_MATCH", "amount": "6.00"}]}
+
+
+def test_billing_with_no_charges(wrapper):
+    assert charges(wrapper, "org_new") == {"org_id": "org_new", "currency": "INR", "total": "0.00", "charges": []}
+
+
+def test_billing_is_per_org(wrapper):
+    validate(wrapper, headers={"X-Org-Id": "org_a"})
+    assert charges(wrapper, "org_b")["charges"] == [] and charges(wrapper, "org_a")["total"] == "6.00"
+
+
+@pytest.mark.parametrize("headers", [{}, {"X-Org-Id": ""}])
+def test_billing_requires_org(wrapper, headers):
+    assert_envelope(wrapper.get("/v1/billing", headers=headers), http_status=400, error_code="MALFORMED_REQUEST",
+                    billed=False)
+
+
+def test_money_adds_up_exactly(wrapper):
+    for _ in range(10):  # 10 x 6.00 = 60.00; summing floats like 0.1 would drift, Decimal does not
+        validate(wrapper)
+    assert charges(wrapper)["total"] == "60.00"
+
+
+@pytest.mark.parametrize("setup", [
+    pytest.param(lambda p: p.post("/_mode/ratelimit"), id="throttled"),
+    pytest.param(lambda p: p.post("/_mode/outage"), id="outage"),
+    pytest.param(lambda p: p.post("/_mode/malformed"), id="truncated reply"),
+])
+def test_errors_are_never_charged(wrapper, provider, setup):
+    setup(provider)
+    validate(wrapper)
+    validate(wrapper, "27BRKN2014PC777")  # E214
+    validate(wrapper, "00BRKN2014PC481")  # E117
+    validate(wrapper, "BAD")              # our input check
+    assert charges(wrapper)["charges"] == []
+
+
+def test_unexpected_bug_after_lookup_is_not_charged(wrapper, wrapper_module, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("bug while building the response")
+    monkeypatch.setattr(wrapper_module, "envelope", boom)
+    assert wrapper.post("/v1/validate", json={"registration_number": PC}, headers=ORG).status_code >= 500
+    assert charges(wrapper)["charges"] == []

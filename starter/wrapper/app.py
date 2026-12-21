@@ -1,15 +1,18 @@
 """Registry validation API: POST /v1/validate in front of the registry provider.
 
 Flow of one request: FastAPI checks headers and body -> normalise and format-check the number ->
-one provider lookup -> map every shape of provider answer to one of our error codes.
+one provider lookup -> map every shape of provider answer to one of our error codes -> charge only on success.
 """
 
 import logging
 import os
 import re
+import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated
 
 import httpx
@@ -18,11 +21,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from common.envelope import envelope
+from common.envelope import SUCCESS_CODES, envelope
 
 PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
 FETCH_PATH = "/api/v3/entity/fetch"
 ATTEMPT_TIMEOUT = 3.5  # seconds; the provider normally answers in under 1 s
+PRICE = Decimal("6.00")  # INR per charged validation; Decimal because floats cannot hold money exactly
 REG_PATTERN = re.compile(r"[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}")  # always used with fullmatch()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -43,12 +47,39 @@ MESSAGES = {
 FAILED_CODES = {"E117": "MALFORMED_REQUEST", "E214": "REGISTRY_FAILURE", "E388": "REGISTRY_THROTTLED"}
 
 OrgId = Annotated[str, Header(min_length=1)]  # X-Org-Id, required and non-empty
+SubmissionId = Annotated[str | None, Header(min_length=1)]  # X-Submission-Id, optional; if sent, non-empty
 
 
 class ValidateRequest(BaseModel):
     model_config = ConfigDict(extra="allow")  # keep unknown fields: replays compare every field exactly
     registration_number: str
     purpose: str | None = None  # free text: never sent to the provider, never returned, never logged
+
+
+def money(amount: Decimal) -> str:
+    return f"{amount:.2f}"  # the API shows money as strings with two decimals
+
+
+class Ledger:
+    """Charges per org. The lock matters: sync endpoints run in a thread pool, so requests run in parallel."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._charges: dict[str, list[dict]] = defaultdict(list)  # org_id -> charges, in order
+
+    def charge(self, org_id: str, submission_id: str | None, error_code: str | None) -> None:
+        with self._lock:
+            self._charges[org_id].append({"submission_id": submission_id, "error_code": error_code, "amount": PRICE})
+        log.info("charge_booked org=%s submission_id=%s amount=%s", org_id, submission_id, money(PRICE))
+
+    def statement(self, org_id: str) -> dict:
+        with self._lock:
+            charges = list(self._charges.get(org_id, ()))  # copy under the lock; .get() adds no empty orgs
+        return {"org_id": org_id, "currency": "INR", "total": money(sum((c["amount"] for c in charges), Decimal(0))),
+                "charges": [{**c, "amount": money(c["amount"])} for c in charges]}
+
+
+LEDGER = Ledger()
 
 
 @app.exception_handler(RequestValidationError)
@@ -145,13 +176,28 @@ def lookup(reg: str) -> Outcome:
     return outcome
 
 
+def run_lookup(org_id: str, submission_id: str | None, reg: str) -> JSONResponse:
+    """Look the number up and charge exactly when the answer is a success (found or NO_MATCH)."""
+    outcome = lookup(reg)
+    code = outcome.error_code
+    if code not in SUCCESS_CODES:
+        return envelope(code, MESSAGES[code])
+    data = None if outcome.entity is None else {"registration_number_masked": mask(reg), **outcome.entity}
+    response = envelope(code, MESSAGES[code], data)  # built first, so nothing can fail after the charge
+    LEDGER.charge(org_id, submission_id, code)
+    return response
+
+
 @app.post("/v1/validate")
-def validate(body: ValidateRequest, x_org_id: OrgId) -> JSONResponse:
+def validate(body: ValidateRequest, x_org_id: OrgId, x_submission_id: SubmissionId = None) -> JSONResponse:
     reg = body.registration_number.strip().upper()  # normalise once; everything below uses reg
     if not REG_PATTERN.fullmatch(reg):
-        log.info("rejected org=%s reason=bad_format length=%d", x_org_id, len(reg))
+        log.info("rejected org=%s submission_id=%s reason=bad_format length=%d", x_org_id, x_submission_id, len(reg))
         return envelope("MALFORMED_REQUEST", MESSAGES["MALFORMED_REQUEST"])
-    log.info("validate org=%s reg=%s", x_org_id, mask(reg))
-    outcome = lookup(reg)
-    data = None if outcome.entity is None else {"registration_number_masked": mask(reg), **outcome.entity}
-    return envelope(outcome.error_code, MESSAGES[outcome.error_code], data)
+    log.info("validate org=%s submission_id=%s reg=%s", x_org_id, x_submission_id, mask(reg))
+    return run_lookup(x_org_id, x_submission_id, reg)
+
+
+@app.get("/v1/billing")
+def billing(x_org_id: OrgId) -> dict:
+    return LEDGER.statement(x_org_id)  # internal read: plain JSON, not the envelope
