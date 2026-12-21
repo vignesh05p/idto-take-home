@@ -2,6 +2,8 @@
 
 import json
 import sys
+import threading
+import time
 
 import httpx
 import pytest
@@ -228,3 +230,161 @@ def test_unexpected_bug_after_lookup_is_not_charged(wrapper, wrapper_module, mon
     monkeypatch.setattr(wrapper_module, "envelope", boom)
     assert wrapper.post("/v1/validate", json={"registration_number": PC}, headers=ORG).status_code >= 500
     assert charges(wrapper)["charges"] == []
+
+
+# ---------------------------------------------------------------- submission ids
+SUB = {**ORG, "X-Submission-Id": "s-1"}
+
+
+def usage(provider):
+    return provider.get("/_usage").json()["billable_calls"]  # lookups the provider billed us for
+
+
+@pytest.mark.parametrize("reg,error_code", [(PC, None), ("27BRKN2014PC310", "NO_MATCH")])
+def test_repeat_is_replayed_not_charged(wrapper, provider, reg, error_code):
+    first = assert_envelope(validate(wrapper, reg, SUB, purpose="kyc"), http_status=200, error_code=error_code,
+                            billed=True)
+    again = assert_envelope(validate(wrapper, f"  {reg.lower()} ", SUB, purpose="kyc"), http_status=200,
+                            error_code=error_code, billed=False, replayed=True)
+    assert {**first, "billed": False, "replayed": True} == again
+    assert len(charges(wrapper)["charges"]) == 1 and usage(provider) == 1
+
+
+@pytest.mark.parametrize("second", [
+    pytest.param({"reg": LLP, "purpose": "kyc"}, id="other number"),
+    pytest.param({"reg": PC, "purpose": "audit"}, id="other purpose"),
+    pytest.param({"reg": PC}, id="purpose left out"),
+    pytest.param({"reg": PC, "purpose": None}, id="purpose null"),
+    pytest.param({"reg": PC, "purpose": "kyc", "extra": 1}, id="extra field"),
+])
+def test_same_id_other_body_is_a_conflict(wrapper, second):
+    validate(wrapper, PC, SUB, purpose="kyc")
+    assert_envelope(validate(wrapper, second.pop("reg"), SUB, **second), http_status=409,
+                    error_code="SUBMISSION_CONFLICT", billed=False)
+    assert len(charges(wrapper)["charges"]) == 1
+    assert_envelope(validate(wrapper, PC, SUB, purpose="kyc"), http_status=200, error_code=None, billed=False,
+                    replayed=True)  # the original is still replayable after a conflict
+
+
+def test_errors_are_not_remembered(wrapper, provider):
+    provider.post("/_mode/outage")
+    assert_envelope(validate(wrapper, headers=SUB), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    provider.post("/_mode/normal")
+    assert_envelope(validate(wrapper, headers=SUB), http_status=200, error_code=None, billed=True)
+    assert_envelope(validate(wrapper, headers=SUB), http_status=200, error_code=None, billed=False, replayed=True)
+
+
+def test_error_then_other_body_is_a_fresh_attempt_not_a_conflict(wrapper):
+    validate(wrapper, "27BRKN2014PC777", SUB)  # E214, not remembered
+    assert_envelope(validate(wrapper, PC, SUB), http_status=200, error_code=None, billed=True)
+
+
+@pytest.mark.parametrize("bad", [
+    pytest.param({"json": {"registration_number": "BAD"}, "headers": SUB}, id="bad number"),
+    pytest.param({"json": {"registration_number": PC}, "headers": {"X-Submission-Id": "s-1"}}, id="no X-Org-Id"),
+    pytest.param({"content": b"{", "headers": {**SUB, "Content-Type": "application/json"}}, id="not JSON"),
+])
+def test_request_checks_run_before_the_submission_lookup(wrapper, bad):
+    validate(wrapper, headers=SUB)
+    assert_envelope(wrapper.post("/v1/validate", **bad), http_status=400, error_code="MALFORMED_REQUEST", billed=False)
+
+
+def test_empty_submission_id_is_rejected(wrapper):
+    assert_envelope(validate(wrapper, headers={**ORG, "X-Submission-Id": ""}), http_status=400,
+                    error_code="MALFORMED_REQUEST", billed=False)
+
+
+def test_submission_ids_are_per_org(wrapper):
+    assert_envelope(validate(wrapper, PC, {"X-Org-Id": "org_a", "X-Submission-Id": "s-1"}), http_status=200,
+                    error_code=None, billed=True)
+    assert_envelope(validate(wrapper, LLP, {"X-Org-Id": "org_b", "X-Submission-Id": "s-1"}), http_status=200,
+                    error_code=None, billed=True)
+    assert charges(wrapper, "org_a")["total"] == charges(wrapper, "org_b")["total"] == "6.00"
+
+
+def test_without_submission_id_every_call_is_new(wrapper):
+    validate(wrapper)
+    assert_envelope(validate(wrapper), http_status=200, error_code=None, billed=True)
+    assert charges(wrapper)["total"] == "12.00"
+
+
+# ---------------------------------------------------------------- same submission id while the first is in flight
+def run_in_parallel(client, count, **request):
+    """Start the first request, give it time to reach the provider, then send the duplicates."""
+    results = [None] * count
+
+    def call(index):
+        results[index] = client.post("/v1/validate", **request)
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(count)]
+    threads[0].start()
+    time.sleep(0.2)
+    for thread in threads[1:]:
+        thread.start()
+    return threads, results
+
+
+def gated_provider(monkeypatch, module, replies):
+    """Fake provider whose first call blocks until the gate opens; `replies` are served in order."""
+    gate, answers = threading.Event(), iter(replies)
+
+    def handler(request):
+        if not gate.is_set():
+            gate.wait(5)
+        return next(answers)(request)
+
+    return gate, fake_provider(monkeypatch, module, handler)
+
+
+def test_duplicate_in_flight_waits_and_is_replayed(wrapper, wrapper_module, monkeypatch):
+    found = {"state": "DONE", "entity": {"EntityName": "N", "IncorpDate": "17/03/2014", "EntityStatus": "LIVE"}}
+    gate, seen = gated_provider(monkeypatch, wrapper_module, [reply(body=found)])
+    threads, results = run_in_parallel(wrapper, 3, json={"registration_number": PC}, headers=SUB)
+    time.sleep(0.2)
+    assert all(thread.is_alive() for thread in threads)  # the duplicates are waiting, not calling the provider
+    gate.set()
+    for thread in threads:
+        thread.join(5)
+    bodies = [r.json() for r in results]
+    assert len(seen) == 1 and len(charges(wrapper)["charges"]) == 1
+    assert sorted(b["billed"] for b in bodies) == [False, False, True]
+    assert sum(b.get("replayed", False) for b in bodies) == 2
+
+
+def test_duplicate_in_flight_retries_when_the_first_fails(wrapper, wrapper_module, monkeypatch):
+    gate, seen = gated_provider(monkeypatch, wrapper_module,
+                                [reply(503, raw=b"<html>down</html>"), reply(body={"state": "DONE", "entity": None})])
+    threads, results = run_in_parallel(wrapper, 2, json={"registration_number": PC}, headers=SUB)
+    gate.set()
+    for thread in threads:
+        thread.join(5)
+    assert_envelope(results[0], http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert_envelope(results[1], http_status=200, error_code="NO_MATCH", billed=True)
+    assert len(seen) == 2
+
+
+def test_other_body_while_in_flight_is_a_conflict_at_once(wrapper, wrapper_module, monkeypatch):
+    gate, _ = gated_provider(monkeypatch, wrapper_module, [reply(body={"state": "DONE", "entity": None})])
+    threads, _results = run_in_parallel(wrapper, 1, json={"registration_number": PC}, headers=SUB)
+    assert_envelope(validate(wrapper, LLP, SUB), http_status=409, error_code="SUBMISSION_CONFLICT", billed=False)
+    gate.set()
+    threads[0].join(5)
+
+
+def test_a_crash_in_the_first_request_does_not_strand_the_waiters(wrapper, wrapper_module, monkeypatch):
+    real_lookup, started, calls = wrapper_module.lookup, threading.Event(), []
+
+    def crash_first(reg):
+        calls.append(reg)
+        if len(calls) == 1:
+            started.set()
+            time.sleep(0.4)  # let the duplicate start waiting
+            raise RuntimeError("bug")
+        return real_lookup(reg)
+
+    monkeypatch.setattr(wrapper_module, "lookup", crash_first)
+    threads, results = run_in_parallel(wrapper, 2, json={"registration_number": PC}, headers=SUB)
+    for thread in threads:
+        thread.join(5)
+    assert_envelope(results[0], http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert_envelope(results[1], http_status=200, error_code=None, billed=True)
