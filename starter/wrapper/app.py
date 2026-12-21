@@ -1,13 +1,14 @@
 """Registry validation API: POST /v1/validate in front of the registry provider.
 
 Flow of one request: FastAPI checks headers and body -> normalise and format-check the number ->
-one provider lookup -> map the provider's answer to our envelope.
+one provider lookup -> map every shape of provider answer to one of our error codes.
 """
 
 import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
 
@@ -34,7 +35,12 @@ MESSAGES = {
     None: "Company found.",
     "NO_MATCH": "No company matches this registration number.",
     "MALFORMED_REQUEST": "registration_number is not a valid registration number.",
+    "REGISTRY_THROTTLED": "The registry is busy. Please retry in a few seconds.",
+    "REGISTRY_FAILURE": "The registry lookup could not be completed. Please retry.",
+    "REGISTRY_TIMEOUT": "The registry did not answer in time. Please retry.",
 }
+# Provider FAILED codes we know. E214 ("could not serve this entity") gives the same answer on retry.
+FAILED_CODES = {"E117": "MALFORMED_REQUEST", "E214": "REGISTRY_FAILURE", "E388": "REGISTRY_THROTTLED"}
 
 OrgId = Annotated[str, Header(min_length=1)]  # X-Org-Id, required and non-empty
 
@@ -58,6 +64,14 @@ def invalid_request(request: Request, exc: RequestValidationError) -> JSONRespon
     return envelope("MALFORMED_REQUEST", "Invalid request: " + "; ".join(problems or ["unknown problem"]) + ".")
 
 
+@app.exception_handler(Exception)
+def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    # Safety net so a bug never reaches a customer as a bare 500 page. Nothing is charged: charging is the
+    # last step of a successful lookup. Log the type only; the message could contain request data.
+    log.error("unexpected_error path=%s type=%s", request.url.path, type(exc).__name__)
+    return envelope("REGISTRY_FAILURE", MESSAGES["REGISTRY_FAILURE"])
+
+
 def mask(reg: str) -> str:
     """27BRKN2014PC481 -> 27**********481: first 2 and last 3 characters stay."""
     return reg[:2] + "*" * (len(reg) - 5) + reg[-3:]
@@ -74,24 +88,61 @@ def parse_date(value: str) -> str:
 
 
 def read_entity(entity: dict) -> dict:
-    """The provider sends CamelCase fields for companies and snake_case fields for LLPs."""
+    """The provider sends CamelCase fields for companies and snake_case fields for LLPs.
+    Raises KeyError/TypeError/ValueError when the entity is in neither shape."""
     if "EntityName" in entity:
         name, incorporated, status = entity["EntityName"], entity["IncorpDate"], entity["EntityStatus"]
     else:
         name, incorporated, status = entity["entity_name"], entity["incorp_date"], entity["entity_status"]
+    if not all(isinstance(value, str) and value for value in (name, status)):
+        raise ValueError("empty or non-text field")
     return {"entity_name": name, "incorporated_on": parse_date(incorporated), "entity_status": status}
 
 
-def lookup(reg: str) -> tuple[str | None, dict | None]:
-    """One provider call -> (error_code, entity)."""
+@dataclass(frozen=True)
+class Outcome:
+    error_code: str | None    # None means the company was found
+    entity: dict | None = None
+
+
+def map_reply(resp: httpx.Response) -> Outcome:
+    """Every shape the provider can send ends in a defined error code; nothing here raises."""
+    if resp.status_code == 429:
+        return Outcome("REGISTRY_THROTTLED")       # what the provider really sends when it throttles
+    if resp.status_code != 200:
+        return Outcome("REGISTRY_FAILURE")         # 5xx, HTML maintenance pages, other 4xx
+    try:
+        body = resp.json()
+    except ValueError:                             # truncated or non-JSON body
+        return Outcome("REGISTRY_FAILURE")
+    if not isinstance(body, dict):
+        return Outcome("REGISTRY_FAILURE")
+    if body.get("state") == "FAILED":              # the documented error form: HTTP 200 with a code
+        return Outcome(FAILED_CODES.get(body.get("code"), "REGISTRY_FAILURE"))
+    if body.get("state") != "DONE" or "entity" not in body:
+        return Outcome("REGISTRY_FAILURE")         # we only charge for an answer we fully understood
+    if body["entity"] is None:
+        return Outcome("NO_MATCH")
+    try:
+        return Outcome(None, read_entity(body["entity"]))
+    except (KeyError, TypeError, ValueError):      # a new or broken entity schema
+        return Outcome("REGISTRY_FAILURE")
+
+
+def lookup(reg: str) -> Outcome:
+    """One provider call. The provider's body is never logged: it can hold names and personal data."""
     started = time.monotonic()
-    resp = http.post(f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, timeout=ATTEMPT_TIMEOUT)
-    body = resp.json()
-    entity = body.get("entity")
-    code, found = ("NO_MATCH", None) if entity is None else (None, read_entity(entity))
+    try:
+        resp = http.post(f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, timeout=ATTEMPT_TIMEOUT)
+    except httpx.TimeoutException:                 # before TransportError: ReadTimeout is both
+        outcome, status = Outcome("REGISTRY_TIMEOUT"), "timeout"
+    except httpx.TransportError:                   # connection refused or reset
+        outcome, status = Outcome("REGISTRY_FAILURE"), "unreachable"
+    else:
+        outcome, status = map_reply(resp), resp.status_code
     log.info("provider_reply http=%s elapsed_ms=%d outcome=%s",
-             resp.status_code, (time.monotonic() - started) * 1000, code or "FOUND")
-    return code, found
+             status, (time.monotonic() - started) * 1000, outcome.error_code or "FOUND")
+    return outcome
 
 
 @app.post("/v1/validate")
@@ -101,6 +152,6 @@ def validate(body: ValidateRequest, x_org_id: OrgId) -> JSONResponse:
         log.info("rejected org=%s reason=bad_format length=%d", x_org_id, len(reg))
         return envelope("MALFORMED_REQUEST", MESSAGES["MALFORMED_REQUEST"])
     log.info("validate org=%s reg=%s", x_org_id, mask(reg))
-    code, entity = lookup(reg)
-    data = None if entity is None else {"registration_number_masked": mask(reg), **entity}
-    return envelope(code, MESSAGES[code], data)
+    outcome = lookup(reg)
+    data = None if outcome.entity is None else {"registration_number_masked": mask(reg), **outcome.entity}
+    return envelope(outcome.error_code, MESSAGES[outcome.error_code], data)

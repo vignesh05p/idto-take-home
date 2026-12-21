@@ -1,5 +1,9 @@
 """Part 1: POST /v1/validate and GET /v1/billing, through the API, against the in-process mock provider."""
 
+import json
+import sys
+
+import httpx
 import pytest
 
 from tests.helpers import assert_envelope
@@ -11,6 +15,29 @@ LLP = "33DNBR2017LL219"  # LLP, snake_case reply with YYYY-MM-DD
 
 def validate(client, reg=PC, headers=ORG, **body):
     return client.post("/v1/validate", json={"registration_number": reg, **body}, headers=headers)
+
+
+@pytest.fixture
+def wrapper_module(wrapper):
+    """The freshly reloaded wrapper.app module, for tests that swap the provider client."""
+    return sys.modules["wrapper.app"]
+
+
+def fake_provider(monkeypatch, module, handler):
+    """Replace the provider with `handler(request) -> httpx.Response`; returns the list of requests seen."""
+    seen = []
+
+    def record(request):
+        seen.append(request)
+        return handler(request)
+
+    monkeypatch.setattr(module, "http", httpx.Client(transport=httpx.MockTransport(record)))
+    return seen
+
+
+def reply(status=200, body=None, raw=None, **headers):
+    content = raw if raw is not None else json.dumps(body).encode()
+    return lambda request: httpx.Response(status, content=content, headers=headers)
 
 
 # ---------------------------------------------------------------- found / no match
@@ -60,3 +87,88 @@ def test_input_check_runs_before_any_provider_call(wrapper, provider):
     validate(wrapper, "27BRKN2014PC48")
     validate(wrapper, PC, headers={})
     assert provider.get("/_usage").json()["billable_calls"] == 0
+
+
+def test_struck_off_company_is_still_found(wrapper):
+    body = assert_envelope(validate(wrapper, "27BRKN2014PB555"), http_status=200, error_code=None, billed=True)
+    assert body["data"]["entity_status"] == "STRUCK_OFF" and body["data"]["entity_name"] == "QUORVIN TEXTILES LIMITED"
+
+
+def test_no_match(wrapper):
+    body = assert_envelope(validate(wrapper, "27BRKN2014PC310"), http_status=200, error_code="NO_MATCH", billed=True)
+    assert body["data"] is None
+
+
+def test_provider_rejects_the_number(wrapper):
+    # Passes our format check, but the provider refuses state code 00 (E117).
+    assert_envelope(validate(wrapper, "00BRKN2014PC481"), http_status=400, error_code="MALFORMED_REQUEST",
+                    billed=False)
+
+
+# ---------------------------------------------------------------- provider misbehaving (real mock modes)
+@pytest.mark.parametrize("mode,http_status,error_code", [
+    ("ratelimit", 429, "REGISTRY_THROTTLED"),  # HTTP 429 + E388
+    ("outage", 502, "REGISTRY_FAILURE"),       # HTTP 503 HTML page
+    ("malformed", 502, "REGISTRY_FAILURE"),    # HTTP 200 with truncated JSON
+])
+def test_provider_modes(wrapper, provider, mode, http_status, error_code):
+    provider.post(f"/_mode/{mode}")
+    assert_envelope(validate(wrapper), http_status=http_status, error_code=error_code, billed=False)
+
+
+def test_provider_cannot_serve_entity(wrapper):
+    # Serial 777 -> FAILED E214.
+    assert_envelope(validate(wrapper, "27BRKN2014PC777"), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+
+
+# ---------------------------------------------------------------- shapes the mock modes don't produce
+@pytest.mark.parametrize("handler,http_status,error_code", [
+    pytest.param(reply(body={"state": "FAILED", "code": "E388", "note": "Too many requests"}, **{"Retry-After": "3"}),
+                 429, "REGISTRY_THROTTLED", id="documented throttle: 200 + E388"),
+    pytest.param(reply(502, {"error": "bad gateway"}), 502, "REGISTRY_FAILURE", id="502 JSON"),
+    pytest.param(reply(401, {"error": "unauthorised"}), 502, "REGISTRY_FAILURE", id="other 4xx"),
+    pytest.param(reply(body={"state": "FAILED", "code": "E999"}), 502, "REGISTRY_FAILURE", id="unknown FAILED code"),
+    pytest.param(reply(body={"state": "PENDING"}), 502, "REGISTRY_FAILURE", id="unknown state"),
+    pytest.param(reply(body={"state": "DONE"}), 502, "REGISTRY_FAILURE", id="DONE without entity key"),
+    pytest.param(reply(body=["DONE"]), 502, "REGISTRY_FAILURE", id="JSON but not an object"),
+    pytest.param(reply(raw=b""), 502, "REGISTRY_FAILURE", id="empty body"),
+    pytest.param(reply(body={"state": "DONE", "entity": {"name": "X"}}), 502, "REGISTRY_FAILURE",
+                 id="unknown entity schema"),
+    pytest.param(reply(body={"state": "DONE", "entity": "QUORVIN"}), 502, "REGISTRY_FAILURE", id="entity not object"),
+    pytest.param(reply(body={"state": "DONE", "entity": {"EntityName": "X", "IncorpDate": "2014/03/17",
+                                                         "EntityStatus": "LIVE"}}),
+                 502, "REGISTRY_FAILURE", id="unknown date format"),
+    pytest.param(reply(body={"state": "DONE", "entity": {"EntityName": None, "IncorpDate": "17/03/2014",
+                                                         "EntityStatus": "LIVE"}}),
+                 502, "REGISTRY_FAILURE", id="null entity name"),
+])
+def test_unusable_provider_replies(wrapper, wrapper_module, monkeypatch, handler, http_status, error_code):
+    fake_provider(monkeypatch, wrapper_module, handler)
+    assert_envelope(validate(wrapper), http_status=http_status, error_code=error_code, billed=False)
+
+
+def test_provider_unreachable(wrapper, wrapper_module, monkeypatch):
+    def refuse(request):
+        raise httpx.ConnectError("connection refused", request=request)
+    fake_provider(monkeypatch, wrapper_module, refuse)
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+
+
+def test_provider_timeout(wrapper, wrapper_module, monkeypatch):
+    def stall(request):
+        raise httpx.ReadTimeout("no answer", request=request)
+    fake_provider(monkeypatch, wrapper_module, stall)
+    assert_envelope(validate(wrapper), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+
+
+def test_unexpected_bug_still_returns_the_envelope(wrapper, wrapper_module, monkeypatch):
+    def boom(reg):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(wrapper_module, "lookup", boom)
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+
+
+def test_provider_gets_only_the_number(wrapper, wrapper_module, monkeypatch):
+    seen = fake_provider(monkeypatch, wrapper_module, reply(body={"state": "DONE", "entity": None}))
+    validate(wrapper, " 27brkn2014pc481", purpose="vendor onboarding")
+    assert json.loads(seen[0].content) == {"brn": PC}  # normalised; purpose never leaves our system
