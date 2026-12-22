@@ -1,7 +1,13 @@
-# Registry validation wrapper: take-home submission
+# Registry validation: take-home submission
 
-Status: **the new wrapper is done**: Part 1, Part 4 (with the circuit breaker) and the API doc (6a,
-[docs/API.md](docs/API.md)). Parts 2, 3, 5, 6b and 6c are still to do; see [What's left](#whats-left).
+Status: **every Part is done**, including the should-do and bonus items.
+
+| Part | Where |
+|---|---|
+| 1 and 4: new wrapper | `wrapper/`, [docs/API.md](docs/API.md) for customers (6a) |
+| 2: investigation of ticket #5823 | [docs/RCA.md](docs/RCA.md) (6b), [docs/CUSTOMER_REPLY.md](docs/CUSTOMER_REPLY.md) (6c) |
+| 3: fixed service | `service/app.py`, [before and after](#the-fixed-service-part-3) |
+| 5: logs | [docs/AI_USE.md](docs/AI_USE.md), [docs/STUCK_LOG.md](docs/STUCK_LOG.md) |
 
 ## Run it
 
@@ -27,7 +33,7 @@ curl -s localhost:8001/v1/billing -H 'X-Org-Id: org_demo'
 curl -s -X POST localhost:9000/_mode/outage     # then: normal, slow, ratelimit, malformed, flaky
 ```
 
-In production also set `HASH_SECRET` (any long random string); see [Privacy](#privacy). Without it the wrapper makes up
+In production also set `HASH_SECRET` (any long random string); see [Privacy](#privacy). Without it each service makes up
 a new one at each start, which is fine for a demo.
 
 When you switch the mock between modes by hand, remember the circuit breaker: after five failed lookups in a row the
@@ -45,8 +51,9 @@ wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back
 | `wrapper/state.py` | What we remember: the ledger, submission ids and the circuit breaker. |
 | `wrapper/privacy.py` | Masking, the log filter and the keyed hash. |
 | `docs/API.md` | The guide for a developer at a customer. |
-| `tests/test_wrapper.py` | 118 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
-| `service/app.py` | The current service (unchanged so far; Part 3). |
+| `tests/test_wrapper.py` | 119 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
+| `service/app.py` | The current service, fixed (Part 3). The original is in commit `8ab107d`. |
+| `tests/test_service.py` | 36 tests for `/screen`, including a replay of the ticket's Friday night from the log. |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
 ## How a validation flows
@@ -208,11 +215,59 @@ I measured each mode with curl and `GET /_usage` before designing around it.
 | Throttling is HTTP 200 + `FAILED` `E388` | HTTP **429** + `E388` + `Retry-After: 3`, and it is billed | Both shapes map to `REGISTRY_THROTTLED` |
 | A key is stored only once its answer is delivered; retry a timeout with a **new** key | It stores the key and bills the lookup **before** replying, even when we have timed out | Retry with the **same** key: free here, and no worse than a new key if the docs were right |
 | (not stated) | It replays by key alone: same key, different `brn` → the first company | The key includes the normalised number |
+| (not stated) | It replays `FAILED` answers too, so one submission could never recover from an error | Each `FAILED` answer (never billed) moves that submission on to a new key |
 | One entity shape (CamelCase, `DD/MM/YYYY`) | LLPs come back snake_case with `YYYY-MM-DD` | Both shapes are read; anything else is `REGISTRY_FAILURE` |
 
 Real servers, 22 Dec: in slow mode a request and its duplicate both ended in `REGISTRY_TIMEOUT` within 11.0 s; the
 provider billed 1 lookup, and repeating the submission later succeeded without a second bill. Thirty simultaneous
 requests with one submission id gave 1 charge, 29 replays and 1 provider bill.
+
+## The fixed service (Part 3)
+
+Causes and evidence are in [docs/RCA.md](docs/RCA.md). Decisions:
+
+- **It reuses `wrapper/registry.py`, `state.py` and `privacy.py`,** so both APIs follow one tested copy of the rules for
+  provider replies, repeats and masking. The response shape, `DD/MM/YYYY` and `/charge-log` are unchanged.
+- **It asks the provider once, with no retries or breaker.** The brief wants those in the wrapper, and `/screen` customers'
+  clients already retry. The timeout is 3.5 s instead of 45.
+- **`/charge-log` without `X-Org-Id`** now returns the 400 envelope, which the brief accepts.
+- **The echoed `registration_number` stays in full,** because `/screen` returns it today. So a remembered result holds it in
+  memory; the logs never do.
+- Unlike the wrapper, it has no limits on body, id or reply size. I kept this fix to the ticket and the brief's rules.
+
+The regression tests, on the original code and then on the fix. To repeat the first run:
+`git checkout 8ab107d -- service/app.py`, run it, then `git checkout HEAD -- service/app.py`.
+
+```
+$ pytest -q --tb=no -k "rc1 or rc2 or rc3 or rc4 or friday or logs_hold" tests/test_service.py     # original
+FFFFFFFFFFFFFFFF                                                         [100%]
+=========================== short test summary info ============================
+FAILED tests/test_service.py::test_rc1_llp_is_found_and_keeps_the_screen_date_format
+FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity0]
+FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity1]
+FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity2]
+FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[X]
+FAILED tests/test_service.py::test_rc3_register_error_is_free
+FAILED tests/test_service.py::test_friday_night_replayed_from_the_log
+FAILED tests/test_service.py::test_rc4_repeats_are_replayed_and_charged_once[27BRKN2014PC481-None]
+FAILED tests/test_service.py::test_rc4_repeats_are_replayed_and_charged_once[27BRKN2014PC310-NO_MATCH]
+FAILED tests/test_service.py::test_rc4_same_id_with_another_body_is_a_conflict
+FAILED tests/test_service.py::test_rc4_duplicate_in_flight_waits_and_is_charged_once
+FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27BRKN2014PC481]
+FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[33DNBR2017LL219]
+FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27BRKN2014PC310]
+FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[24VRDL2019PC777]
+FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27brkn2014pc48]
+16 failed, 20 deselected in 2.82s
+$ pytest -q --tb=no -k "rc1 or rc2 or rc3 or rc4 or friday or logs_hold" tests/test_service.py     # fixed
+................                                                         [100%]
+16 passed, 20 deselected in 2.63s
+```
+
+They fail on behaviour. On the original: `assert 44 == 15` charges for Friday's replay, a 500 for an LLP, a charge after a crash,
+`billed: true` for a register error, three charges for three simultaneous repeats, and a director's name in the log.
+On the original 32 of all 36 tests fail; now all pass. Real servers, 22 Dec: `/screen` gave the
+expected answer in every mock mode, `slow` ended in a 504 after 3.5 s, and no number, name or reply body was in the log.
 
 ## Assumptions
 
@@ -234,9 +289,11 @@ requests with one submission id gave 1 charge, 29 replays and 1 provider bill.
 | 1 Wrapper | 21 Dec, 17:49 IST | 17:56 IST | 6 commits, AI-assisted |
 | 4 Reliability, 6a API doc, cleanup | 22 Dec, 15:05 IST | 15:10 IST | AI-assisted |
 | Security review and capacity test | 22 Dec, 15:32 IST | 15:39 IST | AI-assisted |
+| 2 Investigation, 3 Fix, 5 logs, 6b, 6c | 22 Dec, 17:29 IST | 17:37 IST | AI-assisted |
 
 ## What's left
 
-- Part 2: RCA of ticket #5823 (`docs/RCA.md`) and the customer reply (`docs/CUSTOMER_REPLY.md`).
-- Part 3: fix `service/app.py` with one regression test per root cause, and before/after runs pasted here.
-- Part 5: `docs/AI_USE.md`, `docs/STUCK_LOG.md`.
+- **Before deploying:** the steps at the end of [docs/RCA.md](docs/RCA.md), including approval of the refunds.
+- **Before real production:** login, a database, and a request limit per customer ([Security](#security),
+  [Capacity](#capacity-and-scaling)).
+- `/screen` could get the wrapper's size limits, or its customers could move to `/v1/validate`.
