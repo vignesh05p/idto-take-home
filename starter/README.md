@@ -53,7 +53,7 @@ wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back
 | `docs/API.md` | The guide for a developer at a customer. |
 | `tests/test_wrapper.py` | 119 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
 | `service/app.py` | The current service, fixed (Part 3). The original is in commit `8ab107d`. |
-| `tests/test_service.py` | 36 tests for `/screen`, including a replay of the ticket's Friday night from the log. |
+| `tests/test_service.py` | 39 tests for `/screen`, including a replay of the ticket's Friday night from the log. |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
 ## How a validation flows
@@ -79,8 +79,8 @@ middleware (`guard`) turns any unexpected crash into `REGISTRY_FAILURE` instead 
 
 **We charge only for answers we fully understood.** Success means `state: DONE` and either `entity: null`
 (`NO_MATCH`) or an entity in one of the two known shapes. The charge is the very last step, after the response is
-built, so no error path and no crash can book one. This is the opposite of the current service, which books
-charges in a `finally` block.
+built, so no error path and no crash can book one. This is the opposite of the original `/screen`, which
+booked charges in a `finally` block.
 
 | Provider reply | Our answer | Charged |
 |---|---|---|
@@ -111,6 +111,8 @@ random value when there is no submission id. All attempts of one lookup share it
   share a submission id.
 - *Why the number is in it:* after an error, a customer may reuse a submission id with a different number. The
   mock replays by key alone, so a key without the number would return the *previous* company.
+- *Why it changes after a `FAILED` answer:* the provider replays that answer for the same key, so the submission could
+  never succeed later. `FAILED` is never billed, so a new key costs nothing. The count is kept in `SubmissionStore.refusals`.
 - *Why hashed with a secret:* so our customers' ids never leave our system. The provider knows the number and could guess
   ids like `S-1`; with a plain hash it could confirm each guess.
 
@@ -258,15 +260,15 @@ FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[33D
 FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27BRKN2014PC310]
 FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[24VRDL2019PC777]
 FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27brkn2014pc48]
-16 failed, 20 deselected in 2.82s
+16 failed, 23 deselected in 2.82s
 $ pytest -q --tb=no -k "rc1 or rc2 or rc3 or rc4 or friday or logs_hold" tests/test_service.py     # fixed
 ................                                                         [100%]
-16 passed, 20 deselected in 2.63s
+16 passed, 23 deselected in 2.63s
 ```
 
 They fail on behaviour. On the original: `assert 44 == 15` charges for Friday's replay, a 500 for an LLP, a charge after a crash,
 `billed: true` for a register error, three charges for three simultaneous repeats, and a director's name in the log.
-On the original 32 of all 36 tests fail; now all pass. Real servers, 22 Dec: `/screen` gave the
+On the original 35 of all 39 tests fail; now all pass. Real servers, 22 Dec: `/screen` gave the
 expected answer in every mock mode, `slow` ended in a 504 after 3.5 s, and no number, name or reply body was in the log.
 
 ## Assumptions

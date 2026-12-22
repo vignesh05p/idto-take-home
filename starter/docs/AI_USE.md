@@ -9,9 +9,9 @@ the results and asked for the changes below. The tests and measurements it ran a
    gaps: a body that wasn't UTF-8 got the framework's error page, a registration number used as a submission id was logged in
    full, and an odd provider error code crashed the parser.
 2. *"All you built in one single file."* The wrapper became four files, each with one job.
-3. *"Focus on the privacy because it's a fintech … check function by function."* This found that a crash printed a full number
+3. *"Check function by function … Focus on the privacy because it's a fintech."* This found that a crash printed a full number
    and company name in the server log, and that the hash we sent the provider could be undone by guessing.
-4. *"Recheck one by one as a security engineer … and fix it."* Attacking the running wrapper found five problems. The worst: an
+4. *"Please recheck one by one as a security engineer … and fix it."* Attacking the running wrapper found five problems. The worst: an
    endless provider reply used 4.9 GB of memory.
 5. *"What if the company name is very big?"* Replies of 70,000 characters got past our 64 KB limit.
 
