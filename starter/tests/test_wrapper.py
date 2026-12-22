@@ -1,5 +1,6 @@
 """Part 1: POST /v1/validate and GET /v1/billing, through the API, against the in-process mock provider."""
 
+import hashlib
 import json
 import logging
 import sys
@@ -8,6 +9,7 @@ import time
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from tests.helpers import assert_envelope
 
@@ -178,11 +180,22 @@ def test_provider_timeout(wrapper, wrapper_module, monkeypatch):
     assert_envelope(validate(wrapper), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
 
 
-def test_unexpected_bug_still_returns_the_envelope(wrapper, wrapper_module, monkeypatch):
-    def boom(reg, call_id):
-        raise RuntimeError("bug")
+def test_unexpected_bug_returns_the_envelope_and_leaks_nothing(wrapper_module, wrapper, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+
+    def boom(*args):
+        raise RuntimeError(f"bug while handling {PC} for QUORVIN")
     monkeypatch.setattr(wrapper_module, "lookup", boom)
-    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    # raise_server_exceptions=True: an exception that got past us, into the server's own log, would fail this test.
+    with TestClient(wrapper_module.app, raise_server_exceptions=True) as strict:
+        assert_envelope(validate(strict), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert "unexpected_error type=RuntimeError at=test_wrapper.py" in caplog.text  # enough to find the bug
+    assert PC not in caplog.text and "QUORVIN" not in caplog.text
+
+
+def test_responses_are_never_cached(wrapper):
+    assert validate(wrapper).headers["Cache-Control"] == "no-store"
+    assert wrapper.get("/v1/billing", headers=ORG).headers["Cache-Control"] == "no-store"
 
 
 def test_provider_gets_only_the_number(wrapper, wrapper_module, monkeypatch):
@@ -439,6 +452,13 @@ def test_call_id_does_not_leak_our_customers_ids(wrapper, wrapper_module, monkey
     assert "SRL" not in call_id and "sorrel" not in call_id
 
 
+def test_call_id_cannot_be_guessed_without_our_secret(wrapper, wrapper_module, monkeypatch):
+    # The provider knows the number and could try likely ids; a plain hash of them must not match.
+    [call_id] = sent_call_ids(monkeypatch, wrapper_module, wrapper, [(PC, "org_a", "s-1")])
+    guess = json.dumps(["org_a", "s-1", PC]).encode()
+    assert call_id != hashlib.sha256(guess).hexdigest()
+
+
 def test_repeat_after_a_lost_answer_is_not_billed_twice_by_the_provider(wrapper, provider):
     # The provider serves and bills the lookup, but its reply arrives truncated: we return an error, no charge.
     provider.post("/_mode/malformed")
@@ -475,3 +495,9 @@ def test_logs_mask_a_number_used_as_a_submission_id(wrapper, caplog, submission_
     validate(wrapper, "BAD", headers)
     assert "charge_booked" in caplog.text and PC not in caplog.text.upper()
     assert charges(wrapper)["charges"][0]["submission_id"] == submission_id  # only the logs are masked
+
+
+def test_memory_keeps_no_full_number_or_purpose(wrapper, wrapper_module):
+    validate(wrapper, PC, SUB, purpose="vendor onboarding for TANVI MARKANDE")
+    remembered = str(vars(wrapper_module.SUBMISSIONS)) + str(vars(wrapper_module.LEDGER))
+    assert "s-1" in remembered and PC not in remembered and "TANVI" not in remembered
