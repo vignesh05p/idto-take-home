@@ -21,9 +21,11 @@ from typing import Annotated
 
 import httpx
 from fastapi import FastAPI, Header, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
+from starlette.exceptions import HTTPException
 
 from common.envelope import SUCCESS_CODES, envelope
 
@@ -31,10 +33,26 @@ PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
 FETCH_PATH = "/api/v3/entity/fetch"
 ATTEMPT_TIMEOUT = 3.5  # seconds; the provider normally answers in under 1 s
 PRICE = Decimal("6.00")  # INR per charged validation; Decimal because floats cannot hold money exactly
-REG_PATTERN = re.compile(r"[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}")  # always used with fullmatch()
+REG_PATTERN = re.compile(r"[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}")  # input check uses fullmatch()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("wrapper")
+
+
+def mask(reg: str) -> str:
+    """27BRKN2014PC481 -> 27**********481: first 2 and last 3 characters stay."""
+    return reg[:2] + "*" * (len(reg) - 5) + reg[-3:]
+
+
+def mask_numbers(record: logging.LogRecord) -> bool:
+    """Runs on every line we log. Customers choose their own org and submission ids, so an id can contain a
+    registration number; mask it here, once, instead of trusting every log call to remember."""
+    record.msg = re.sub(REG_PATTERN.pattern, lambda found: mask(found[0]), record.getMessage(), flags=re.IGNORECASE)
+    record.args = None  # already merged into msg
+    return True  # keep the line
+
+
+log.addFilter(mask_numbers)
 
 app = FastAPI(title="Registry validation API")
 http = httpx.Client(timeout=ATTEMPT_TIMEOUT)  # one pooled client for every provider call; tests patch it
@@ -139,17 +157,22 @@ def invalid_request(request: Request, exc: RequestValidationError) -> JSONRespon
     return envelope("MALFORMED_REQUEST", "Invalid request: " + "; ".join(problems or ["unknown problem"]) + ".")
 
 
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException) -> Response:
+    # FastAPI raises a plain 400, not a validation error, when it cannot even read the body (such as bytes that
+    # are not UTF-8). Every other status, such as 404 and 405, keeps the framework's own answer.
+    if exc.status_code != 400:
+        return await http_exception_handler(request, exc)
+    log.info("rejected reason=unreadable_body")
+    return envelope("MALFORMED_REQUEST", "Invalid request: the body could not be read as JSON.")
+
+
 @app.exception_handler(Exception)
 def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     # Safety net so a bug never reaches a customer as a bare 500 page. Nothing is charged: charging is the
     # last step of a successful lookup. Log the type only; the message could contain request data.
     log.error("unexpected_error path=%s type=%s", request.url.path, type(exc).__name__)
     return envelope("REGISTRY_FAILURE", MESSAGES["REGISTRY_FAILURE"])
-
-
-def mask(reg: str) -> str:
-    """27BRKN2014PC481 -> 27**********481: first 2 and last 3 characters stay."""
-    return reg[:2] + "*" * (len(reg) - 5) + reg[-3:]
 
 
 def parse_date(value: str) -> str:
@@ -193,7 +216,7 @@ def map_reply(resp: httpx.Response) -> Outcome:
     if not isinstance(body, dict):
         return Outcome("REGISTRY_FAILURE")
     if body.get("state") == "FAILED":              # the documented error form: HTTP 200 with a code
-        return Outcome(FAILED_CODES.get(body.get("code"), "REGISTRY_FAILURE"))
+        return Outcome(FAILED_CODES.get(str(body.get("code")), "REGISTRY_FAILURE"))  # str(): a list can't be a key
     if body.get("state") != "DONE" or "entity" not in body:
         return Outcome("REGISTRY_FAILURE")         # we only charge for an answer we fully understood
     if body["entity"] is None:

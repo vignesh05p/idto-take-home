@@ -35,7 +35,7 @@ curl -s -X POST localhost:9000/_mode/outage     # then: normal, slow, ratelimit,
 | Path | What it is |
 |---|---|
 | `wrapper/app.py` | The new integration: `POST /v1/validate`, `GET /v1/billing`. |
-| `tests/test_wrapper.py` | 85 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes the mock can't produce). |
+| `tests/test_wrapper.py` | 87 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes the mock can't produce). |
 | `service/app.py` | The current service (unchanged so far; Part 3). |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
@@ -54,8 +54,9 @@ success (found / NO_MATCH)? ──▶ build response, then charge INR 6.00, then
 ## Design decisions
 
 **Every error in the envelope.** One `RequestValidationError` handler turns every header and body problem into
-`MALFORMED_REQUEST` (missing or empty `X-Org-Id`, missing body, non-JSON, a JSON array, wrong types). FastAPI's
-own 404/405 are left alone on purpose: an unknown URL is not a malformed request. A last-resort `Exception`
+`MALFORMED_REQUEST` (missing or empty `X-Org-Id`, missing body, non-JSON, a JSON array, wrong types). A body that
+can't even be decoded (not UTF-8) skips that handler and raises a plain `HTTPException(400)`, so a second handler
+covers it. FastAPI's own 404/405 are left alone on purpose: an unknown URL is not a malformed request. A last-resort `Exception`
 handler returns `REGISTRY_FAILURE` instead of a bare 500 page.
 
 **We charge only for answers we fully understood.** Success means `state: DONE` and either `entity: null`
@@ -96,7 +97,9 @@ value when there is no submission id.
 
 **Logs** carry event names, org and submission ids, the *masked* number, the provider's HTTP status, latency and
 the outcome. They never carry the full number, company or director names, `purpose`, or the provider's raw
-body. A test greps the captured logs for all of these in every provider mode.
+body. Tests grep the captured logs for these in the normal, outage, malformed and ratelimit modes. Customers
+choose their own submission ids, so an id can contain a registration number: a filter on our logger masks any
+full number in every line we write.
 
 ## Provider docs vs. what the mock does
 

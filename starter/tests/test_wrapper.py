@@ -75,6 +75,8 @@ def test_bad_format_is_rejected(wrapper, reg):
     pytest.param({"json": {"registration_number": PC}, "headers": {"X-Org-Id": ""}}, id="empty X-Org-Id"),
     pytest.param({"headers": ORG}, id="no body"),
     pytest.param({"content": b"{not json", "headers": {**ORG, "Content-Type": "application/json"}}, id="not JSON"),
+    pytest.param({"content": b'{"registration_number": "\xff"}', "headers": {**ORG, "Content-Type": "application/json"}},
+                 id="not UTF-8"),
     pytest.param({"json": [PC], "headers": ORG}, id="JSON array"),
     pytest.param({"json": {}, "headers": ORG}, id="no registration_number"),
     pytest.param({"json": {"registration_number": 27}, "headers": ORG}, id="number not a string"),
@@ -84,6 +86,11 @@ def test_bad_format_is_rejected(wrapper, reg):
 def test_bad_request_is_400_envelope(wrapper, kwargs):
     assert_envelope(wrapper.post("/v1/validate", **kwargs), http_status=400, error_code="MALFORMED_REQUEST",
                     billed=False)
+
+
+def test_unknown_url_and_wrong_method_keep_their_own_status(wrapper):
+    assert wrapper.get("/v1/nothing-here").status_code == 404
+    assert wrapper.get("/v1/validate").status_code == 405
 
 
 def test_input_check_runs_before_any_provider_call(wrapper, provider):
@@ -148,6 +155,13 @@ def test_provider_cannot_serve_entity(wrapper):
 def test_unusable_provider_replies(wrapper, wrapper_module, monkeypatch, handler, http_status, error_code):
     fake_provider(monkeypatch, wrapper_module, handler)
     assert_envelope(validate(wrapper), http_status=http_status, error_code=error_code, billed=False)
+
+
+def test_odd_failed_code_is_mapped_not_crashed(wrapper, wrapper_module, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    fake_provider(monkeypatch, wrapper_module, reply(body={"state": "FAILED", "code": ["E388"]}))
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert "unexpected_error" not in caplog.text  # handled by map_reply, not by the safety net
 
 
 def test_provider_unreachable(wrapper, wrapper_module, monkeypatch):
@@ -449,3 +463,15 @@ def test_logs_hold_no_full_number_names_or_provider_body(wrapper, provider, capl
     for secret in (PC, LLP, "27BRKN2014PC48", "QUORVIN", "TANVI", "vendor onboarding",
                    "HaldenCorporateData", "Please try again shortly", "HCD-"):  # last 3: provider bodies
         assert secret not in logs, secret
+
+
+@pytest.mark.parametrize("submission_id", [PC, f"kyc-{PC.lower()}-1"])
+def test_logs_mask_a_number_used_as_a_submission_id(wrapper, caplog, submission_id):
+    caplog.set_level(logging.DEBUG)
+    headers = {**ORG, "X-Submission-Id": submission_id}
+    validate(wrapper, PC, headers)   # charged
+    validate(wrapper, PC, headers)   # replayed
+    validate(wrapper, LLP, headers)  # conflict
+    validate(wrapper, "BAD", headers)
+    assert "charge_booked" in caplog.text and PC not in caplog.text.upper()
+    assert charges(wrapper)["charges"][0]["submission_id"] == submission_id  # only the logs are masked
