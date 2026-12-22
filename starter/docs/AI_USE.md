@@ -3,6 +3,18 @@
 I used Claude Code for the whole assignment. It wrote most of the code, tests and documents. I set the direction, questioned
 the results and asked for the changes below. The tests and measurements it ran are in the README.
 
+## Two skills, made before the code
+
+A skill is a set of written instructions that Claude Code loads before it works. Before Part 1, I had it write two, and I told
+it to use them for the building:
+
+- **`senior-fullstack-engineer`**, how to work: evidence before conclusions, charge only for a success, no personal data in
+  logs, a test for every rule.
+- **`python-fastapi-backend`**, how to write it: errors, timeouts, retries, repeat protection and tests in FastAPI, with small
+  examples that have their own checks.
+
+They set the standard, but they didn't replace checking: several of the mistakes below happened with them in use.
+
 ## The prompts that mattered most
 
 1. *"So step one done, right? Please go through, check it again."* Part 1 had 85 passing tests. The second look found three
