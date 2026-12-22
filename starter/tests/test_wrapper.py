@@ -703,6 +703,16 @@ def test_security_endless_provider_reply_does_not_fill_memory(wrapper, wrapper_m
     assert len(sent) <= 6  # two pieces per attempt, then we hang up
 
 
+@pytest.mark.parametrize("name_length, http_status, error_code",
+                         [(60_000, 200, None), (70_000, 502, "REGISTRY_FAILURE")])
+def test_security_reply_limit_also_applies_to_a_complete_reply(wrapper, wrapper_module, monkeypatch, name_length,
+                                                               http_status, error_code):
+    entity = {"EntityName": "A" * name_length, "IncorpDate": "17/03/2014", "EntityStatus": "LIVE"}
+    fake_provider(monkeypatch, wrapper_module,
+                  lambda request: httpx.Response(200, json={"state": "DONE", "entity": entity}))
+    assert_envelope(validate(wrapper), http_status=http_status, error_code=error_code, billed=error_code is None)
+
+
 def test_security_ids_cannot_forge_log_lines(wrapper, caplog):
     caplog.set_level(logging.INFO)
     fake = b"s1\x1b[2J\x85 org=org_victim outcome='FOUND"  # terminal codes, a line break, a quote, made-up fields

@@ -142,7 +142,7 @@ def call_provider(reg: str, call_id: str, timeout: float) -> Outcome:
             for chunk in resp.iter_bytes():
                 content += chunk
                 if len(content) > MAX_REPLY:
-                    break  # hang up; what we have won't parse, so it counts as a broken reply
+                    raise httpx.RequestError("reply too big")  # hang up; handled below as a broken reply
                 # httpx times each read, not the whole reply: a provider sending one byte a second never trips it.
                 if time.monotonic() - started > timeout:
                     raise httpx.ReadTimeout("reply too slow")

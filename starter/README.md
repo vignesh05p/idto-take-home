@@ -45,7 +45,7 @@ wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back
 | `wrapper/state.py` | What we remember: the ledger, submission ids and the circuit breaker. |
 | `wrapper/privacy.py` | Masking, the log filter and the keyed hash. |
 | `docs/API.md` | The guide for a developer at a customer. |
-| `tests/test_wrapper.py` | 116 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
+| `tests/test_wrapper.py` | 118 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
 | `service/app.py` | The current service (unchanged so far; Part 3). |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
