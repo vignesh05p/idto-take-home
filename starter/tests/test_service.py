@@ -47,12 +47,32 @@ def test_rc1_llp_is_found_and_keeps_the_screen_date_format(service):
 
 
 # ---------------------------------------------------------------- RC2: charged even when the check crashed
-@pytest.mark.parametrize("entity", [{"NewName": "X"}, {"EntityName": "X"}, ["X"], "X"])
+@pytest.mark.parametrize("entity", [
+    {"NewName": "X"}, {"EntityName": "X"}, ["X"], "X",
+    {"EntityName": "  ", "IncorpDate": "17/03/2014", "EntityStatus": "LIVE"}])  # a blank name is no answer
 def test_rc2_a_reply_we_cannot_read_is_an_error_and_free(service, monkeypatch, entity):
     fake_provider(monkeypatch, lambda request: httpx.Response(200, json={"state": "DONE", "entity": entity}))
     response = screen(service)
     assert charges(service) == []
     assert_envelope(response, http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+
+
+@pytest.mark.parametrize("http_status, body, level, reason", [
+    (200, {"state": "DONE", "entity": {"legalName": "SECRET LLP"}}, "ERROR", "unknown_format"),
+    (200, {"state": "DONE"}, "ERROR", "unknown_format"),
+    (200, {"state": "FAILED", "code": "E214", "note": "SECRET"}, "INFO", "failed_E214"),
+    (200, {"state": "FAILED", "code": "SECRET"}, "INFO", "failed_other"),
+    (503, {}, "INFO", "http_error"),
+])
+def test_the_log_tells_a_new_format_from_other_failures(service, monkeypatch, caplog, http_status, body, level, reason):
+    """The next format change must set off an alert on day one, not a customer's ticket."""
+    caplog.set_level(logging.INFO)
+    fake_provider(monkeypatch, lambda request: httpx.Response(http_status, json=body))
+    screen(service)
+    lines = [(r.levelname, r.getMessage().rpartition("reason=")[2])
+             for r in caplog.records if "_reply" in r.getMessage()]
+    assert lines == [(level, reason)]
+    assert "SECRET" not in caplog.text
 
 
 # ---------------------------------------------------------------- RC3: provider errors were billed
@@ -210,8 +230,41 @@ def test_no_answer_from_the_provider_is_a_defined_error_and_free(service, monkey
     assert charges(service) == []
 
 
-def test_we_give_up_on_a_silent_provider_after_seconds_not_minutes():
-    assert service_app.http.timeout.read == service_app.http.timeout.connect == 3.5  # was 45
+def test_we_give_up_on_a_silent_provider_after_seconds_not_minutes(service, monkeypatch):
+    seen = []
+
+    def silent(request):
+        seen.append(request.extensions["timeout"])
+        raise httpx.ReadTimeout("no answer", request=request)
+    monkeypatch.setattr(service_app, "http",
+                        httpx.Client(transport=httpx.MockTransport(silent), timeout=service_app.http.timeout))
+    screen(service)
+    assert [(t["read"], t["connect"]) for t in seen] == [(3.5, 3.5)]  # one try; it was 45 seconds
+
+
+def test_a_reply_that_drips_in_slowly_is_cut_off(service, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def drip():
+        for _ in range(60):  # one byte a second: no single read is ever slow
+            now[0] += 1
+            yield b" "
+    fake_provider(monkeypatch, lambda request: httpx.Response(200, content=drip()))
+    assert_envelope(screen(service, headers=ORG), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+    assert now[0] - 1000 <= service_app.PROVIDER_TIMEOUT + 1  # at most the one read in progress
+
+
+def test_an_endless_reply_does_not_fill_memory(service, monkeypatch):
+    sent = []
+
+    def endless():
+        while len(sent) < 1000:
+            sent.append(1)
+            yield b" " * 50_000
+    fake_provider(monkeypatch, lambda request: httpx.Response(200, content=endless()))
+    assert_envelope(screen(service), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert len(sent) <= 2
 
 
 def test_a_bug_in_our_code_is_an_envelope_free_and_leaks_nothing(service, monkeypatch, caplog):

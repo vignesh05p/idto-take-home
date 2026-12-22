@@ -1,7 +1,7 @@
 """Current production integration (v2): POST /screen, one charge per successful registry check.
 
 Fixed after ticket #5823 (docs/RCA.md). The rules that protect money and personal data come from wrapper/, so the old
-and the new API share one tested copy: registry.py reads provider replies, state.py remembers submission ids, privacy.py
+and the new API share one tested copy: registry.py talks to the provider, state.py remembers submission ids, privacy.py
 masks. Unlike the wrapper, /screen asks the provider once and never retries: its customers' clients already do.
 """
 
@@ -23,7 +23,7 @@ from starlette.exceptions import HTTPException
 
 from common.envelope import SUCCESS_CODES, envelope
 from wrapper.privacy import REG_NUMBER, mask, mask_log_values, private_hash
-from wrapper.registry import TIMED_OUT, UNAVAILABLE, Outcome, map_reply
+from wrapper.registry import ask_provider
 from wrapper.state import SubmissionStore
 
 PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
@@ -47,7 +47,7 @@ for logger in (log, logging.getLogger("uvicorn.access")):
     logger.addFilter(mask_log_values)
 
 app = FastAPI(title="Registry check service v2")
-http = httpx.Client(timeout=PROVIDER_TIMEOUT)
+http = httpx.Client()
 LEDGER: list[dict] = []
 SUBMISSIONS = SubmissionStore()
 
@@ -99,23 +99,9 @@ def provider_call_id(org_id: str, submission_id: str | None, reg: str) -> str:
     return private_hash(org_id, submission_id, reg, str(SUBMISSIONS.refusals[org_id, submission_id]))
 
 
-def ask_provider(reg: str, call_id: str) -> Outcome:
-    started, status = time.monotonic(), "none"
-    try:
-        resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg}, headers={"X-Call-Id": call_id})
-        status, outcome = resp.status_code, map_reply(resp.status_code, resp.content)
-    except httpx.TimeoutException:
-        outcome = TIMED_OUT
-    except httpx.RequestError:
-        outcome = UNAVAILABLE
-    log.info("source_reply http=%s elapsed_ms=%d outcome=%s",
-             status, (time.monotonic() - started) * 1000, outcome.error_code or "FOUND")
-    return outcome
-
-
 def look_up_and_charge(org_id: str, submission_id: str | None, reg: str) -> tuple[JSONResponse, dict | None]:
     """Charge only for a success, as the last step. Returns the response and, for a success, what to replay."""
-    outcome = ask_provider(reg, provider_call_id(org_id, submission_id, reg))
+    outcome = ask_provider(http, PROVIDER_URL, reg, provider_call_id(org_id, submission_id, reg), PROVIDER_TIMEOUT, log)
     code, data = outcome.error_code, None
     if outcome.refused and submission_id is not None:
         SUBMISSIONS.refusals[org_id, submission_id] += 1  # the next try gets a new X-Call-Id

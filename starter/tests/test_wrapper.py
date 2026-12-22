@@ -530,6 +530,7 @@ def clock(wrapper_module, monkeypatch):
     clock = FakeClock()
     monkeypatch.setattr(wrapper_module, "time", clock)
     monkeypatch.setattr(sys.modules["wrapper.state"], "time", clock)
+    monkeypatch.setattr(sys.modules["wrapper.registry"], "time", clock)
     monkeypatch.setattr(wrapper_module, "RETRY_PAUSE", 0.2)
     return clock
 

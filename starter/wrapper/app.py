@@ -3,7 +3,7 @@
 One request: check headers and body -> normalise and check the number -> submission id (replay, conflict, wait or
 proceed) -> ask the provider -> charge only on success -> remember the success for replays.
 
-registry.py reads provider replies, state.py holds what we remember, privacy.py keeps personal data in.
+registry.py asks the provider and reads its replies, state.py holds what we remember, privacy.py keeps personal data in.
 """
 
 import json
@@ -24,11 +24,10 @@ from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 from common.envelope import SUCCESS_CODES, envelope
 from wrapper.privacy import REG_NUMBER, mask, mask_log_values, private_hash
-from wrapper.registry import TIMED_OUT, UNAVAILABLE, Outcome, map_reply
+from wrapper.registry import TIMED_OUT, Outcome, ask_provider
 from wrapper.state import CircuitBreaker, Ledger, SubmissionStore
 
 PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
-FETCH_PATH = "/api/v3/entity/fetch"
 
 # Seconds. Three attempts and their pauses just fit the budget: 3.5 + 0.2 + 3.5 + 0.4 + 3.4 = 11.
 ATTEMPT_TIMEOUT = 3.5
@@ -38,7 +37,6 @@ RETRY_PAUSE = 0.2  # times the attempt number
 MIN_ATTEMPT = 1.0  # the provider answers in under 1 s; a shorter attempt could fail even when it is healthy
 
 MAX_BODY = 16 * 1024  # bytes; a real request is under 1 KB
-MAX_REPLY = 64 * 1024  # bytes; a real reply is under 1 KB
 MAX_ID = 200  # characters
 
 MESSAGES = {
@@ -136,30 +134,6 @@ def provider_call_id(org_id: str, submission_id: str | None, reg: str) -> str:
     return private_hash(org_id, submission_id, reg, str(SUBMISSIONS.refusals[org_id, submission_id]))
 
 
-def call_provider(reg: str, call_id: str, timeout: float) -> Outcome:
-    """One attempt. We log its status and timing, never its body: that can hold names and personal data."""
-    started, status, content = time.monotonic(), "none", bytearray()
-    try:
-        with http.stream("POST", f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, headers={"X-Call-Id": call_id},
-                         timeout=timeout) as resp:
-            status = resp.status_code
-            for chunk in resp.iter_bytes():
-                content += chunk
-                if len(content) > MAX_REPLY:
-                    raise httpx.RequestError("reply too big")  # hang up; handled below as a broken reply
-                # httpx times each read, not the whole reply: a provider sending one byte a second never trips it.
-                if time.monotonic() - started > timeout:
-                    raise httpx.ReadTimeout("reply too slow")
-        outcome = map_reply(status, content)
-    except httpx.TimeoutException:  # before RequestError, its parent class
-        outcome = TIMED_OUT
-    except httpx.RequestError:  # refused, reset, or a reply that cannot be decoded
-        outcome = UNAVAILABLE
-    log.info("provider_reply http=%s elapsed_ms=%d outcome=%s",
-             status, (time.monotonic() - started) * 1000, outcome.error_code or "FOUND")
-    return outcome
-
-
 def lookup(reg: str, call_id: str, deadline: float) -> Outcome:
     """Ask the provider, unless it is down, and try again while that can help and there is time for a fair attempt.
 
@@ -172,7 +146,7 @@ def lookup(reg: str, call_id: str, deadline: float) -> Outcome:
         log.warning("failed_fast reason=provider_down")
         return Outcome("REGISTRY_DOWN")
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        outcome = call_provider(reg, call_id, min(ATTEMPT_TIMEOUT, deadline - time.monotonic()))
+        outcome = ask_provider(http, PROVIDER_URL, reg, call_id, min(ATTEMPT_TIMEOUT, deadline - time.monotonic()), log)
         pause = RETRY_PAUSE * attempt
         time_left = deadline - time.monotonic() - pause
         if not outcome.retryable or attempt == MAX_ATTEMPTS or time_left < MIN_ATTEMPT:
