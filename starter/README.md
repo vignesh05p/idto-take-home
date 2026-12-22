@@ -58,6 +58,8 @@ wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back
 
 ## How a validation flows
 
+[The same as a picture](../assets/how-it-works.png).
+
 ```
 FastAPI checks X-Org-Id and the JSON body ──invalid──▶ 400 MALFORMED_REQUEST (envelope, never a 422)
 normalise: strip + uppercase, then format check ──bad──▶ 400, no provider call
