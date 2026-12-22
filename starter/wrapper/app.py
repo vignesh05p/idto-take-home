@@ -32,7 +32,7 @@ FETCH_PATH = "/api/v3/entity/fetch"
 
 # Seconds. Three attempts and their pauses just fit the budget: 3.5 + 0.2 + 3.5 + 0.4 + 3.4 = 11.
 ATTEMPT_TIMEOUT = 3.5
-TOTAL_BUDGET = 11.0  # the whole request, including any wait for a duplicate in flight
+TOTAL_BUDGET = 11.0
 MAX_ATTEMPTS = 3
 RETRY_PAUSE = 0.2  # times the attempt number
 MIN_ATTEMPT = 1.0  # the provider answers in under 1 s; a shorter attempt could fail even when it is healthy
@@ -59,7 +59,7 @@ for logger in (log, logging.getLogger("uvicorn.access")):  # the second one is t
 
 app = FastAPI(title="Registry validation API")
 app.add_middleware(RequestBodyLimitMiddleware, max_body_size=MAX_BODY)  # added before guard(), so it runs inside it
-http = httpx.Client()  # one pooled client for every provider call; tests replace it
+http = httpx.Client()
 LEDGER = Ledger()
 SUBMISSIONS = SubmissionStore()
 BREAKER = CircuitBreaker(threshold=5, cooldown=10.0)
