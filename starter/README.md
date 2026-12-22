@@ -1,7 +1,7 @@
 # Registry validation wrapper: take-home submission
 
-Status: **Part 1 done** (wrapper, billing, submission ids, in-flight wait). Parts 2–6 are in progress; see
-[What's left](#whats-left).
+Status: **the new wrapper is done**: Part 1, Part 4 (with the circuit breaker) and the API doc (6a,
+[docs/API.md](docs/API.md)). Parts 2, 3, 5, 6b and 6c are still to do; see [What's left](#whats-left).
 
 ## Run it
 
@@ -27,6 +27,12 @@ curl -s localhost:8001/v1/billing -H 'X-Org-Id: org_demo'
 curl -s -X POST localhost:9000/_mode/outage     # then: normal, slow, ratelimit, malformed, flaky
 ```
 
+In production also set `HASH_SECRET` (any long random string); see [Privacy](#privacy). Without it the wrapper makes up
+a new one at each start, which is fine for a demo.
+
+When you switch the mock between modes by hand, remember the circuit breaker: after five failed lookups in a row the
+wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back to `normal`.
+
 `pytest` prints `StarletteDeprecationWarning`s about `httpx` and `timeout` with the TestClient. They are expected
 (see the starter notes) and harmless.
 
@@ -34,8 +40,12 @@ curl -s -X POST localhost:9000/_mode/outage     # then: normal, slow, ratelimit,
 
 | Path | What it is |
 |---|---|
-| `wrapper/app.py` | The new integration: `POST /v1/validate`, `GET /v1/billing`. |
-| `tests/test_wrapper.py` | 87 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes the mock can't produce). |
+| `wrapper/app.py` | The endpoints, the provider call with its retries, and the charge. Start reading at `validate()`. |
+| `wrapper/registry.py` | Turns any provider reply into one of our outcomes. Pure functions. |
+| `wrapper/state.py` | What we remember: the ledger, submission ids and the circuit breaker. |
+| `wrapper/privacy.py` | Masking, the log filter and the keyed hash. |
+| `docs/API.md` | The guide for a developer at a customer. |
+| `tests/test_wrapper.py` | 109 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
 | `service/app.py` | The current service (unchanged so far; Part 3). |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
@@ -47,7 +57,8 @@ normalise: strip + uppercase, then format check ──bad──▶ 400, no provi
 X-Submission-Id given? ── replay (same body) ──▶ original result, billed false, replayed true
                        ── conflict (other body) ──▶ 409 SUBMISSION_CONFLICT
                        ── in flight ──▶ wait for it, then replay or try again
-one provider call (X-Call-Id, 3.5 s timeout) ──▶ map every reply shape to an error code
+circuit breaker open? ──▶ 503 REGISTRY_DOWN, no provider call
+up to 3 attempts (same X-Call-Id, 3.5 s each, 11 s in total) ──▶ map every reply shape to an error code
 success (found / NO_MATCH)? ──▶ build response, then charge INR 6.00, then remember it for replays
 ```
 
@@ -56,8 +67,8 @@ success (found / NO_MATCH)? ──▶ build response, then charge INR 6.00, then
 **Every error in the envelope.** One `RequestValidationError` handler turns every header and body problem into
 `MALFORMED_REQUEST` (missing or empty `X-Org-Id`, missing body, non-JSON, a JSON array, wrong types). A body that
 can't even be decoded (not UTF-8) skips that handler and raises a plain `HTTPException(400)`, so a second handler
-covers it. FastAPI's own 404/405 are left alone on purpose: an unknown URL is not a malformed request. A last-resort `Exception`
-handler returns `REGISTRY_FAILURE` instead of a bare 500 page.
+covers it. FastAPI's own 404/405 are left alone on purpose: an unknown URL is not a malformed request. A small
+middleware (`guard`) turns any unexpected crash into `REGISTRY_FAILURE` instead of a bare 500 page.
 
 **We charge only for answers we fully understood.** Success means `state: DONE` and either `entity: null`
 (`NO_MATCH`) or an entity in one of the two known shapes. The charge is the very last step, after the response is
@@ -71,7 +82,8 @@ charges in a `finally` block.
 | `FAILED` `E117` (number rejected) | 400 `MALFORMED_REQUEST` | no |
 | HTTP 429, or `FAILED` `E388` | 429 `REGISTRY_THROTTLED` | no |
 | `FAILED` `E214` or an unknown code, 5xx, HTML page, truncated JSON, unknown state or entity schema | 502 `REGISTRY_FAILURE` | no |
-| No answer within 3.5 s | 504 `REGISTRY_TIMEOUT` | no |
+| No complete answer in time | 504 `REGISTRY_TIMEOUT` | no |
+| Five failed lookups in a row, so we don't call | 503 `REGISTRY_DOWN` | no |
 | Connection refused | 502 `REGISTRY_FAILURE` | no |
 
 **Money** is `Decimal`, never float, and is shown as two-decimal strings. The ledger and the submission store
@@ -84,22 +96,52 @@ comparison). Only successes are remembered. A duplicate that arrives while the f
 waits for it: it replays the success, or makes its own fresh attempt if the first one failed. The endpoint is a
 plain `def` so that waiting blocks a worker thread, not the event loop.
 
-**The `X-Call-Id` we send to the provider** is `sha256(org_id, submission_id, normalised number)`, or a random
-value when there is no submission id.
+**The `X-Call-Id` we send to the provider** is a keyed hash of the org, the submission id and the normalised number, or a
+random value when there is no submission id. All attempts of one lookup share it.
 - *Why send one at all:* the provider bills every `DONE` lookup it serves under a key it hasn't seen before.
-  Without a key, a customer who repeats a submission after a lost answer (a truncated reply, a timeout) would
-  cost us a second provider bill. A test shows the repeat is replayed by the provider for free.
+  Without a key, every retry after a lost answer (a truncated reply, a timeout) would cost us another bill.
 - *Why the org is in it:* the provider remembers keys across our whole account, and two of our customers may
   share a submission id.
 - *Why the number is in it:* after an error, a customer may reuse a submission id with a different number. The
   mock replays by key alone, so a key without the number would return the *previous* company.
-- *Why hashed:* our customers' ids never leave our system.
+- *Why hashed with a secret:* so our customers' ids never leave our system. The provider knows the number and could guess
+  ids like `S-1`; with a plain hash it could confirm each guess.
 
-**Logs** carry event names, org and submission ids, the *masked* number, the provider's HTTP status, latency and
-the outcome. They never carry the full number, company or director names, `purpose`, or the provider's raw
-body. Tests grep the captured logs for these in the normal, outage, malformed and ratelimit modes. Customers
-choose their own submission ids, so an id can contain a registration number: a filter on our logger masks any
-full number in every line we write.
+### Reliability (Part 4)
+
+| Provider trouble | Retry? | Why |
+|---|---|---|
+| 5xx, HTML page, connection refused or reset | yes | Often over in a moment, and not billed |
+| Timeout | yes, same `X-Call-Id` | The mock has already billed it; the same id is answered for free |
+| Truncated or non-JSON reply | yes, same `X-Call-Id` | Same reason |
+| Throttled (429 or `E388`) | **no** | The provider bills every request it throttles, and more traffic makes throttling worse |
+| `E117`, `E214`, other 4xx, unknown shapes | no | The same question gets the same answer |
+
+- **Three attempts**, because that is what fits: 3.5 + 0.2 + 3.5 + 0.4 + 3.4 = 11 seconds.
+- **The 11 seconds cover the whole request**, including waiting for a duplicate in flight. Otherwise duplicates that
+  fail one after another could queue for minutes. So a duplicate whose wait used up the time gets
+  `REGISTRY_TIMEOUT`, not a fresh attempt.
+- **We time the whole reply ourselves.** httpx's timeout applies to each read, so a provider that drips one byte a
+  second would never trigger it. The cut-off can be late by one read at most.
+- **No attempt starts with less than 1 second left:** it could fail even against a healthy provider.
+- **Circuit breaker:** after five failed lookups in a row (each already retried) we answer `REGISTRY_DOWN` at once, and let
+  one lookup through every 10 seconds as a test. It counts lookups, not attempts, so a flaky provider that recovers on
+  a retry doesn't trip it. Replays still work while it is open. It is shared by all customers, because they all
+  share the one provider.
+
+### Privacy
+
+| Where data could leak | What we do |
+|---|---|
+| Logs | Event names, ids, the *masked* number, status and timing. Never the full number, a name, `purpose` or the provider's body. A filter on our logger also masks numbers that customers put inside their own ids. |
+| Crash reports | The server would print the exception text, which can hold request data. `guard` logs only its type, file and line. |
+| Memory | Submission ids are remembered with a keyed hash of the body, not the number or `purpose`. A stored result holds the masked number and the company's public details. |
+| The provider | Gets only the number and a hash. Never `purpose`, the org or the submission id. |
+| Caches | Every response has `Cache-Control: no-store`. |
+| Error messages | Say what kind of problem it was, never repeat the input. |
+
+Not covered here: `X-Org-Id` is trusted as sent, as the brief defines it. In production an API key or login must prove who
+the caller is, or anyone could read another customer's billing.
 
 ## Provider docs vs. what the mock does
 
@@ -108,13 +150,13 @@ I measured each mode with curl and `GET /_usage` before designing around it.
 | Docs say | Mock does | What the wrapper does |
 |---|---|---|
 | Throttling is HTTP 200 + `FAILED` `E388` | HTTP **429** + `E388` + `Retry-After: 3`, and it is billed | Both shapes map to `REGISTRY_THROTTLED` |
-| A key is stored only once its answer is delivered; retry a timeout with a **new** key | It stores the key and bills the lookup **before** replying, even when we have timed out | Reuse the same key for the same logical lookup (decides Part 4's retries) |
+| A key is stored only once its answer is delivered; retry a timeout with a **new** key | It stores the key and bills the lookup **before** replying, even when we have timed out | Retry with the **same** key: free here, and no worse than a new key if the docs were right |
 | (not stated) | It replays by key alone: same key, different `brn` → the first company | The key includes the normalised number |
 | One entity shape (CamelCase, `DD/MM/YYYY`) | LLPs come back snake_case with `YYYY-MM-DD` | Both shapes are read; anything else is `REGISTRY_FAILURE` |
 
-One real-server run across every mode had the provider bill us for **7** lookups while customers were charged for
-**4**. The difference is throttled, truncated and timed-out calls that the provider still bills. That is why
-Part 4's retry policy has to be careful.
+Real servers, 22 Dec: in slow mode a request and its duplicate both ended in `REGISTRY_TIMEOUT` within 11.0 s; the
+provider billed 1 lookup, and repeating the submission later succeeded without a second bill. Thirty simultaneous
+requests with one submission id gave 1 charge, 29 replays and 1 provider bill.
 
 ## Assumptions
 
@@ -125,19 +167,19 @@ Part 4's retry policy has to be careful.
   for an answer we can't read.
 - Unexpected internal errors use `REGISTRY_FAILURE` (502), since the envelope has no 500 code.
 - State is in memory per process (the brief's `/screen` does the same). In production the ledger and submission
-  store would live in a database, with a unique constraint on `(org_id, submission_id)` and an expiry for old ids.
+  store would live in a database, with a unique constraint on `(org_id, submission_id)`. How long to remember an id is
+  a business decision (a repeat after that is charged again), so nothing expires here.
 
 ## Time spent
 
 | Part | Start | End | Notes |
 |---|---|---|---|
 | Setup, reading the brief, probing the mock | 21 Dec, morning | 17:49 IST | |
-| 1 Wrapper | 17:49 IST | 17:56 IST | 6 commits, AI-assisted |
+| 1 Wrapper | 21 Dec, 17:49 IST | 17:56 IST | 6 commits, AI-assisted |
+| 4 Reliability, 6a API doc, cleanup | 22 Dec, 15:05 IST | 15:10 IST | AI-assisted |
 
 ## What's left
 
 - Part 2: RCA of ticket #5823 (`docs/RCA.md`) and the customer reply (`docs/CUSTOMER_REPLY.md`).
 - Part 3: fix `service/app.py` with one regression test per root cause, and before/after runs pasted here.
-- Part 4: retries within an 11 s total budget, same `X-Call-Id` on every attempt, no retry of billed throttles,
-  `REGISTRY_DOWN` circuit breaker.
-- Parts 5–6: `docs/AI_USE.md`, `docs/STUCK_LOG.md`, `docs/API.md`.
+- Part 5: `docs/AI_USE.md`, `docs/STUCK_LOG.md`.
