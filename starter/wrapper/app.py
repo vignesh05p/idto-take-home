@@ -23,12 +23,18 @@ from starlette.exceptions import HTTPException
 
 from common.envelope import SUCCESS_CODES, envelope
 from wrapper.privacy import REG_NUMBER, mask, mask_log_line, private_hash
-from wrapper.registry import UNUSABLE, Outcome, map_reply
+from wrapper.registry import TIMED_OUT, UNAVAILABLE, Outcome, map_reply
 from wrapper.state import Ledger, SubmissionStore
 
 PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
 FETCH_PATH = "/api/v3/entity/fetch"
-ATTEMPT_TIMEOUT = 3.5  # seconds; the provider normally answers in under 1 s
+
+# Seconds. Three attempts and their pauses just fit the budget: 3.5 + 0.2 + 3.5 + 0.4 + 3.4 = 11.
+ATTEMPT_TIMEOUT = 3.5
+TOTAL_BUDGET = 11.0  # the whole request, including any wait for a duplicate in flight
+MAX_ATTEMPTS = 3
+RETRY_PAUSE = 0.2  # times the attempt number
+MIN_ATTEMPT = 1.0  # the provider answers in under 1 s; a shorter attempt could fail even when it is healthy
 
 MESSAGES = {
     None: "Company found.",
@@ -113,19 +119,43 @@ def provider_call_id(org_id: str, submission_id: str | None, reg: str) -> str:
     return uuid.uuid4().hex if submission_id is None else private_hash(org_id, submission_id, reg)
 
 
-def lookup(reg: str, call_id: str) -> Outcome:
-    """One provider call. We log its status and timing, never its body: that can hold names and personal data."""
-    started, status = time.monotonic(), "none"
+def call_provider(reg: str, call_id: str, timeout: float) -> Outcome:
+    """One attempt. We log its status and timing, never its body: that can hold names and personal data."""
+    started, status, content = time.monotonic(), "none", bytearray()
     try:
-        resp = http.post(f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, headers={"X-Call-Id": call_id},
-                         timeout=ATTEMPT_TIMEOUT)
-        status, outcome = resp.status_code, map_reply(resp.status_code, resp.content)
+        with http.stream("POST", f"{PROVIDER_URL}{FETCH_PATH}", json={"brn": reg}, headers={"X-Call-Id": call_id},
+                         timeout=timeout) as resp:
+            status = resp.status_code
+            for chunk in resp.iter_bytes():
+                content += chunk
+                # httpx times each read, not the whole reply: a provider sending one byte a second never trips it.
+                if time.monotonic() - started > timeout:
+                    raise httpx.ReadTimeout("reply too slow")
+        outcome = map_reply(status, content)
     except httpx.TimeoutException:  # before RequestError, its parent class
-        outcome = Outcome("REGISTRY_TIMEOUT")
+        outcome = TIMED_OUT
     except httpx.RequestError:  # refused, reset, or a reply that cannot be decoded
-        outcome = UNUSABLE
+        outcome = UNAVAILABLE
     log.info("provider_reply http=%s elapsed_ms=%d outcome=%s",
              status, (time.monotonic() - started) * 1000, outcome.error_code or "FOUND")
+    return outcome
+
+
+def lookup(reg: str, call_id: str, deadline: float) -> Outcome:
+    """Ask the provider, trying again while that can help and there is time for a fair attempt.
+
+    Every attempt sends the same call_id. The provider's docs say to use a new one after a timeout, but it bills a
+    lookup before replying: a new id would be billed again, the same id is answered for free.
+    """
+    outcome = TIMED_OUT  # if waiting for a duplicate already used up the time
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_ATTEMPT:
+            break
+        outcome = call_provider(reg, call_id, min(ATTEMPT_TIMEOUT, remaining))
+        if not outcome.retryable or attempt == MAX_ATTEMPTS:
+            break
+        time.sleep(RETRY_PAUSE * attempt)
     return outcome
 
 
@@ -137,10 +167,11 @@ def fingerprint(body: ValidateRequest, reg: str) -> str:
     return private_hash(json.dumps({**fields, "registration_number": reg}, sort_keys=True))
 
 
-def look_up_and_charge(org_id: str, submission_id: str | None, reg: str) -> tuple[JSONResponse, dict | None]:
+def look_up_and_charge(org_id: str, submission_id: str | None, reg: str,
+                       deadline: float) -> tuple[JSONResponse, dict | None]:
     """Charge exactly when the answer is a success (found or NO_MATCH).
     Returns the response and, for a success, the result to remember for replays."""
-    outcome = lookup(reg, provider_call_id(org_id, submission_id, reg))
+    outcome = lookup(reg, provider_call_id(org_id, submission_id, reg), deadline)
     code = outcome.error_code
     if code not in SUCCESS_CODES:
         return error(code), None
@@ -154,22 +185,23 @@ def look_up_and_charge(org_id: str, submission_id: str | None, reg: str) -> tupl
 
 @app.post("/v1/validate")
 def validate(body: ValidateRequest, x_org_id: OrgId, x_submission_id: SubmissionId = None) -> JSONResponse:
+    deadline = time.monotonic() + TOTAL_BUDGET
     reg = body.registration_number.strip().upper()  # normalise once; everything below uses reg
     if not REG_NUMBER.fullmatch(reg):
         log.info("rejected org=%s submission_id=%s reason=bad_format", x_org_id, x_submission_id)
         return error("MALFORMED_REQUEST")
     log.info("validate org=%s submission_id=%s reg=%s", x_org_id, x_submission_id, mask(reg))
     if x_submission_id is None:
-        return look_up_and_charge(x_org_id, None, reg)[0]
+        return look_up_and_charge(x_org_id, None, reg, deadline)[0]
 
     key, digest = (x_org_id, x_submission_id), fingerprint(body, reg)  # key per org: customers never share results
-    decision, previous = SUBMISSIONS.claim(key, digest)
+    decision, previous = SUBMISSIONS.claim(key, digest, deadline)
     if decision != "proceed":
         log.info("not_looked_up org=%s submission_id=%s reason=%s", x_org_id, x_submission_id, decision)
         return envelope(**previous, billed=False, replayed=True) if decision == "replay" else error(decision)
     result = None
     try:
-        response, result = look_up_and_charge(x_org_id, x_submission_id, reg)
+        response, result = look_up_and_charge(x_org_id, x_submission_id, reg, deadline)
     finally:
         SUBMISSIONS.release(key, digest, result)  # finally does only this: never leave waiting requests hanging
     return response

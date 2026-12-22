@@ -5,6 +5,7 @@ endpoints in a thread pool, so requests really do run at the same time.
 """
 
 import threading
+import time
 from collections import defaultdict
 from decimal import Decimal
 
@@ -45,8 +46,9 @@ class SubmissionStore:
         self._done: dict[tuple[str, str], tuple[str, dict]] = {}  # key -> (fingerprint, result)
         self._running: dict[tuple[str, str], tuple[threading.Event, str]] = {}  # key -> (finished, fingerprint)
 
-    def claim(self, key: tuple[str, str], fingerprint: str) -> tuple[str, dict | None]:
-        """Returns ("proceed", None), ("replay", result) or (error_code, None). After "proceed", call release()."""
+    def claim(self, key: tuple[str, str], fingerprint: str, deadline: float) -> tuple[str, dict | None]:
+        """Returns ("proceed", None), ("replay", result) or (error_code, None). After "proceed", call release().
+        `deadline` (time.monotonic) ends the wait: duplicates that fail one after another could queue for minutes."""
         while True:
             with self._lock:
                 if key in self._done:
@@ -58,7 +60,9 @@ class SubmissionStore:
                 finished, running_fingerprint = self._running[key]
             if running_fingerprint != fingerprint:
                 return "SUBMISSION_CONFLICT", None  # assumption: no need to wait to know the bodies differ
-            finished.wait()  # outside the lock, or the first request could never release()
+            # Wait without holding the lock, or the first request could never release().
+            if not finished.wait(max(0.0, deadline - time.monotonic())):
+                return "REGISTRY_TIMEOUT", None
             # Loop: the first request either stored a success (we replay) or failed (we proceed ourselves).
 
     def release(self, key: tuple[str, str], fingerprint: str, result: dict | None) -> None:

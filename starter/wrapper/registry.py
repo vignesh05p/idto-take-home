@@ -12,10 +12,12 @@ FAILED_CODES = {"E117": "MALFORMED_REQUEST", "E214": "REGISTRY_FAILURE", "E388":
 class Outcome:
     error_code: str | None  # None means the company was found
     entity: dict | None = None
+    retryable: bool = False  # the provider is in trouble: another try may work, and is free with the same X-Call-Id
 
 
-THROTTLED = Outcome("REGISTRY_THROTTLED")
-UNUSABLE = Outcome("REGISTRY_FAILURE")
+UNUSABLE = Outcome("REGISTRY_FAILURE")  # a reply we can't use; asking again would get the same one
+UNAVAILABLE = Outcome("REGISTRY_FAILURE", retryable=True)
+TIMED_OUT = Outcome("REGISTRY_TIMEOUT", retryable=True)
 
 
 def parse_date(value: str) -> str:
@@ -42,13 +44,15 @@ def read_entity(entity: dict) -> dict:
 def map_reply(status: int, content: bytes) -> Outcome:
     """Every reply ends in a defined outcome; nothing here raises. Success only for a reply we fully understood."""
     if status == 429:  # how throttling really arrives; the docs say 200 with E388, handled below
-        return THROTTLED
-    if status != 200:  # 5xx, HTML maintenance pages, other 4xx
+        return Outcome("REGISTRY_THROTTLED")  # not retryable: the provider bills us for every request it throttles
+    if status >= 500:  # including HTML maintenance pages
+        return UNAVAILABLE
+    if status != 200:  # other 4xx, redirects
         return UNUSABLE
     try:
         body = json.loads(content)
     except (ValueError, RecursionError):  # truncated, not JSON, or nested absurdly deep
-        return UNUSABLE
+        return UNAVAILABLE
     if not isinstance(body, dict):
         return UNUSABLE
     if body.get("state") == "FAILED":

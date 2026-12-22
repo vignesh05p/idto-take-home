@@ -28,6 +28,11 @@ def wrapper_module(wrapper):
     return sys.modules["wrapper.app"]
 
 
+@pytest.fixture(autouse=True)
+def no_retry_pause(wrapper_module, monkeypatch):
+    monkeypatch.setattr(wrapper_module, "RETRY_PAUSE", 0)  # keep the suite fast; test_retry_* cover the pauses
+
+
 def fake_provider(monkeypatch, module, handler):
     """Replace the provider with `handler(request) -> httpx.Response`; returns the list of requests seen."""
     seen = []
@@ -77,8 +82,8 @@ def test_bad_format_is_rejected(wrapper, reg):
     pytest.param({"json": {"registration_number": PC}, "headers": {"X-Org-Id": ""}}, id="empty X-Org-Id"),
     pytest.param({"headers": ORG}, id="no body"),
     pytest.param({"content": b"{not json", "headers": {**ORG, "Content-Type": "application/json"}}, id="not JSON"),
-    pytest.param({"content": b'{"registration_number": "\xff"}', "headers": {**ORG, "Content-Type": "application/json"}},
-                 id="not UTF-8"),
+    pytest.param({"content": b'{"registration_number": "\xff"}',
+                  "headers": {**ORG, "Content-Type": "application/json"}}, id="not UTF-8"),
     pytest.param({"json": [PC], "headers": ORG}, id="JSON array"),
     pytest.param({"json": {}, "headers": ORG}, id="no registration_number"),
     pytest.param({"json": {"registration_number": 27}, "headers": ORG}, id="number not a string"),
@@ -382,7 +387,7 @@ def test_duplicate_in_flight_waits_and_is_replayed(wrapper, wrapper_module, monk
 
 def test_duplicate_in_flight_retries_when_the_first_fails(wrapper, wrapper_module, monkeypatch):
     gate, seen = gated_provider(monkeypatch, wrapper_module,
-                                [reply(503, raw=b"<html>down</html>"), reply(body={"state": "DONE", "entity": None})])
+                                [reply(404, raw=b"not retried"), reply(body={"state": "DONE", "entity": None})])
     threads, results = run_in_parallel(wrapper, 2, json={"registration_number": PC}, headers=SUB)
     gate.set()
     for thread in threads:
@@ -403,13 +408,13 @@ def test_other_body_while_in_flight_is_a_conflict_at_once(wrapper, wrapper_modul
 def test_a_crash_in_the_first_request_does_not_strand_the_waiters(wrapper, wrapper_module, monkeypatch):
     real_lookup, started, calls = wrapper_module.lookup, threading.Event(), []
 
-    def crash_first(reg, call_id):
+    def crash_first(reg, call_id, deadline):
         calls.append(reg)
         if len(calls) == 1:
             started.set()
             time.sleep(0.4)  # let the duplicate start waiting
             raise RuntimeError("bug")
-        return real_lookup(reg, call_id)
+        return real_lookup(reg, call_id, deadline)
 
     monkeypatch.setattr(wrapper_module, "lookup", crash_first)
     threads, results = run_in_parallel(wrapper, 2, json={"registration_number": PC}, headers=SUB)
@@ -421,9 +426,9 @@ def test_a_crash_in_the_first_request_does_not_strand_the_waiters(wrapper, wrapp
 
 # ---------------------------------------------------------------- X-Call-Id: the provider never bills us twice
 def sent_call_ids(monkeypatch, module, client, requests):
-    """Send each (number, org, submission id) to a provider that always fails, so every request reaches it
-    (failures are not replayed), and return the X-Call-Id of each provider call."""
-    seen = fake_provider(monkeypatch, module, reply(503, raw=b"down"))
+    """Send each (number, org, submission id) to a provider that always fails, so every request reaches it once
+    (failures are not replayed, a 404 is not retried), and return the X-Call-Id of each provider call."""
+    seen = fake_provider(monkeypatch, module, reply(404, raw=b"nope"))
     for reg, org, submission_id in requests:
         headers = {"X-Org-Id": org} | ({"X-Submission-Id": submission_id} if submission_id else {})
         validate(client, reg, headers)
@@ -501,3 +506,108 @@ def test_memory_keeps_no_full_number_or_purpose(wrapper, wrapper_module):
     validate(wrapper, PC, SUB, purpose="vendor onboarding for TANVI MARKANDE")
     remembered = str(vars(wrapper_module.SUBMISSIONS)) + str(vars(wrapper_module.LEDGER))
     assert "s-1" in remembered and PC not in remembered and "TANVI" not in remembered
+
+
+# ---------------------------------------------------------------- Part 4: timeouts, budget, retries
+class FakeClock:
+    """Stands in for the `time` module: sleeping and slow replies move the clock, so tests never really wait."""
+
+    def __init__(self):
+        self.now, self.sleeps = 1000.0, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(wrapper_module, monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(wrapper_module, "time", clock)
+    monkeypatch.setattr(sys.modules["wrapper.state"], "time", clock)
+    monkeypatch.setattr(wrapper_module, "RETRY_PAUSE", 0.2)
+    return clock
+
+
+def stalling(clock):
+    """A provider that never answers: each call uses up exactly the timeout it was given."""
+    def handler(request):
+        clock.now += request.extensions["timeout"]["read"]
+        raise httpx.ReadTimeout("no answer", request=request)
+    return handler
+
+
+def in_order(*replies):
+    answers = iter(replies)
+    return lambda request: next(answers)(request)
+
+
+NO_MATCH = reply(body={"state": "DONE", "entity": None})
+
+
+def test_retry_after_a_temporary_failure_succeeds_and_charges_once(wrapper, wrapper_module, monkeypatch, clock):
+    seen = fake_provider(monkeypatch, wrapper_module, in_order(reply(502, raw=b"bad"), reply(raw=b'{"sta'), NO_MATCH))
+    assert_envelope(validate(wrapper), http_status=200, error_code="NO_MATCH", billed=True)
+    assert len(seen) == 3 and clock.sleeps == [0.2, 0.4] and len(charges(wrapper)["charges"]) == 1
+    # No submission id here, and still one id for all attempts: the provider bills one lookup, not three.
+    assert len({request.headers["X-Call-Id"] for request in seen}) == 1
+
+
+@pytest.mark.parametrize("handler", [
+    pytest.param(reply(429, {"state": "FAILED", "code": "E388"}), id="throttled 429: every try is billed"),
+    pytest.param(reply(body={"state": "FAILED", "code": "E388"}), id="throttled 200: every try is billed"),
+    pytest.param(reply(body={"state": "FAILED", "code": "E117"}), id="number rejected"),
+    pytest.param(reply(body={"state": "FAILED", "code": "E214"}), id="entity cannot be served"),
+    pytest.param(reply(401, raw=b"no"), id="other 4xx"),
+    pytest.param(reply(body={"state": "DONE", "entity": {"x": 1}}), id="unknown entity shape"),
+    pytest.param(NO_MATCH, id="success"),
+])
+def test_retry_never_happens_when_it_costs_or_cannot_help(wrapper, wrapper_module, monkeypatch, handler):
+    seen = fake_provider(monkeypatch, wrapper_module, handler)
+    validate(wrapper)
+    assert len(seen) == 1
+
+
+def test_silent_provider_is_given_up_after_the_total_budget(wrapper, wrapper_module, monkeypatch, clock):
+    start, seen = clock.now, fake_provider(monkeypatch, wrapper_module, stalling(clock))
+    assert_envelope(validate(wrapper), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+    assert [round(r.extensions["timeout"]["read"], 1) for r in seen] == [3.5, 3.5, 3.4]
+    assert round(clock.now - start, 6) == 11.0 and charges(wrapper)["charges"] == []
+
+
+def test_reply_that_drips_in_slowly_is_cut_off(wrapper, wrapper_module, monkeypatch, clock):
+    def drip():
+        for _ in range(60):  # one byte a second: no single read is ever slow
+            clock.now += 1
+            yield b" "
+    start = clock.now
+    fake_provider(monkeypatch, wrapper_module, lambda request: httpx.Response(200, content=drip()))
+    assert_envelope(validate(wrapper), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+    assert clock.now - start <= 12  # the budget, plus at most the one read in progress
+
+
+def test_no_attempt_without_time_for_a_fair_one(wrapper, wrapper_module, monkeypatch, clock):
+    seen = fake_provider(monkeypatch, wrapper_module, stalling(clock))
+    monkeypatch.setattr(wrapper_module, "TOTAL_BUDGET", 4.0)  # after one attempt and a pause, 0.3 s are left
+    assert_envelope(validate(wrapper), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+    assert len(seen) == 1
+
+
+def test_waiting_for_a_duplicate_in_flight_counts_against_the_budget(wrapper, wrapper_module, monkeypatch):
+    gate, seen = gated_provider(monkeypatch, wrapper_module, [NO_MATCH])
+    threads, results = run_in_parallel(wrapper, 1, json={"registration_number": PC}, headers=SUB)
+    monkeypatch.setattr(wrapper_module, "TOTAL_BUDGET", 0.3)  # for the duplicate only: the first is already running
+    assert_envelope(validate(wrapper, PC, SUB), http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+    gate.set()
+    threads[0].join(5)
+    assert_envelope(results[0], http_status=200, error_code="NO_MATCH", billed=True)
+    assert len(seen) == 1 and len(charges(wrapper)["charges"]) == 1
+
+
+def test_retry_of_a_truncated_reply_is_billed_once_by_the_provider(wrapper, provider):
+    provider.post("/_mode/malformed")  # the mock bills the lookup, then cuts its reply short, every time
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert usage(provider) == 1  # three attempts, one bill
