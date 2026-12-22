@@ -611,3 +611,64 @@ def test_retry_of_a_truncated_reply_is_billed_once_by_the_provider(wrapper, prov
     provider.post("/_mode/malformed")  # the mock bills the lookup, then cuts its reply short, every time
     assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
     assert usage(provider) == 1  # three attempts, one bill
+
+
+# ---------------------------------------------------------------- Part 4 bonus: fail fast when the provider is down
+def break_provider(client, monkeypatch, module):
+    """Five failed lookups in a row; returns the provider calls seen, for counting further ones."""
+    seen = fake_provider(monkeypatch, module, reply(503, raw=b"<html>down</html>"))
+    for _ in range(5):
+        assert_envelope(validate(client), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    seen.clear()
+    return seen
+
+
+def test_breaker_answers_at_once_without_calling_the_provider(wrapper, wrapper_module, monkeypatch, clock):
+    seen = break_provider(wrapper, monkeypatch, wrapper_module)
+    start = clock.now
+    assert_envelope(validate(wrapper), http_status=503, error_code="REGISTRY_DOWN", billed=False)
+    assert seen == [] and clock.now == start and charges(wrapper)["charges"] == []
+
+
+def test_breaker_closes_after_one_successful_test(wrapper, wrapper_module, monkeypatch, clock):
+    break_provider(wrapper, monkeypatch, wrapper_module)
+    clock.now += 10
+    fake_provider(monkeypatch, wrapper_module, NO_MATCH)
+    for _ in range(2):
+        assert_envelope(validate(wrapper), http_status=200, error_code="NO_MATCH", billed=True)
+
+
+def test_breaker_stays_open_when_the_test_fails(wrapper, wrapper_module, monkeypatch, clock):
+    seen = break_provider(wrapper, monkeypatch, wrapper_module)
+    clock.now += 10
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    seen.clear()
+    assert_envelope(validate(wrapper), http_status=503, error_code="REGISTRY_DOWN", billed=False)
+    assert seen == []
+
+
+def test_breaker_lets_only_one_request_test_the_provider(wrapper, wrapper_module, monkeypatch, clock):
+    break_provider(wrapper, monkeypatch, wrapper_module)
+    clock.now += 10
+    gate, seen = gated_provider(monkeypatch, wrapper_module, [NO_MATCH])
+    threads, results = run_in_parallel(wrapper, 1, json={"registration_number": PC}, headers=ORG)
+    assert_envelope(validate(wrapper, LLP), http_status=503, error_code="REGISTRY_DOWN", billed=False)
+    gate.set()
+    threads[0].join(5)
+    assert_envelope(results[0], http_status=200, error_code="NO_MATCH", billed=True)
+    assert len(seen) == 1
+
+
+def test_breaker_ignores_failures_that_are_not_in_a_row(wrapper, wrapper_module, monkeypatch):
+    for _ in range(2):  # a rejected number is a clear answer: the provider is up
+        fake_provider(monkeypatch, wrapper_module, reply(503, raw=b"down"))
+        for _ in range(4):
+            validate(wrapper)
+        fake_provider(monkeypatch, wrapper_module, reply(body={"state": "FAILED", "code": "E117"}))
+        assert_envelope(validate(wrapper), http_status=400, error_code="MALFORMED_REQUEST", billed=False)
+
+
+def test_breaker_does_not_block_replays(wrapper, wrapper_module, monkeypatch):
+    validate(wrapper, PC, SUB)
+    break_provider(wrapper, monkeypatch, wrapper_module)
+    assert_envelope(validate(wrapper, PC, SUB), http_status=200, error_code=None, billed=False, replayed=True)

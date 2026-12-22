@@ -1,4 +1,4 @@
-"""What the wrapper remembers between requests: charges and finished submissions.
+"""What the wrapper remembers between requests: charges, finished submissions and the provider's health.
 
 In memory, so one process only; production needs a database. Every class has a lock because FastAPI runs our
 endpoints in a thread pool, so requests really do run at the same time.
@@ -71,3 +71,31 @@ class SubmissionStore:
             if result is not None:  # successes only
                 self._done[key] = (fingerprint, result)
         finished.set()  # wake every request waiting on this id
+
+
+class CircuitBreaker:
+    """Stops calling a provider that is down, so customers get an instant answer instead of an 11 s wait.
+
+    After `threshold` failed lookups in a row it refuses calls. Every `cooldown` seconds it lets one lookup through
+    as a test: a success closes it again, a failure keeps it open.
+    """
+
+    def __init__(self, threshold: int, cooldown: float) -> None:
+        self._lock = threading.Lock()
+        self._threshold, self._cooldown = threshold, cooldown
+        self._failures = 0
+        self._next_test = 0.0  # time.monotonic(); only used while open
+
+    def allow(self) -> bool:
+        with self._lock:
+            if self._failures < self._threshold:
+                return True
+            if time.monotonic() < self._next_test:
+                return False
+            self._next_test = time.monotonic() + self._cooldown  # this caller is the test; the others keep waiting
+            return True
+
+    def record(self, success: bool) -> None:
+        with self._lock:
+            self._failures = 0 if success else self._failures + 1
+            self._next_test = time.monotonic() + self._cooldown

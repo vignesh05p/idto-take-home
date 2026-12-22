@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException
 from common.envelope import SUCCESS_CODES, envelope
 from wrapper.privacy import REG_NUMBER, mask, mask_log_line, private_hash
 from wrapper.registry import TIMED_OUT, UNAVAILABLE, Outcome, map_reply
-from wrapper.state import Ledger, SubmissionStore
+from wrapper.state import CircuitBreaker, Ledger, SubmissionStore
 
 PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
 FETCH_PATH = "/api/v3/entity/fetch"
@@ -44,6 +44,7 @@ MESSAGES = {
     "REGISTRY_THROTTLED": "The registry is busy. Please retry in a few seconds.",
     "REGISTRY_FAILURE": "The registry lookup could not be completed. Please retry.",
     "REGISTRY_TIMEOUT": "The registry did not answer in time. Please retry.",
+    "REGISTRY_DOWN": "The registry is unavailable right now. Please retry in a minute.",
 }
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -54,6 +55,7 @@ app = FastAPI(title="Registry validation API")
 http = httpx.Client()  # one pooled client for every provider call; tests replace it
 LEDGER = Ledger()
 SUBMISSIONS = SubmissionStore()
+BREAKER = CircuitBreaker(threshold=5, cooldown=10.0)
 
 OrgId = Annotated[str, Header(min_length=1)]  # X-Org-Id, required and non-empty
 SubmissionId = Annotated[str | None, Header(min_length=1)]  # X-Submission-Id, optional; if sent, non-empty
@@ -142,20 +144,24 @@ def call_provider(reg: str, call_id: str, timeout: float) -> Outcome:
 
 
 def lookup(reg: str, call_id: str, deadline: float) -> Outcome:
-    """Ask the provider, trying again while that can help and there is time for a fair attempt.
+    """Ask the provider, unless it is down, and try again while that can help and there is time for a fair attempt.
 
     Every attempt sends the same call_id. The provider's docs say to use a new one after a timeout, but it bills a
     lookup before replying: a new id would be billed again, the same id is answered for free.
     """
-    outcome = TIMED_OUT  # if waiting for a duplicate already used up the time
+    if deadline - time.monotonic() < MIN_ATTEMPT:  # waiting for a duplicate in flight used up the time
+        return TIMED_OUT
+    if not BREAKER.allow():
+        log.warning("failed_fast reason=provider_down")
+        return Outcome("REGISTRY_DOWN")
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        remaining = deadline - time.monotonic()
-        if remaining < MIN_ATTEMPT:
+        outcome = call_provider(reg, call_id, min(ATTEMPT_TIMEOUT, deadline - time.monotonic()))
+        pause = RETRY_PAUSE * attempt
+        time_left = deadline - time.monotonic() - pause
+        if not outcome.retryable or attempt == MAX_ATTEMPTS or time_left < MIN_ATTEMPT:
             break
-        outcome = call_provider(reg, call_id, min(ATTEMPT_TIMEOUT, remaining))
-        if not outcome.retryable or attempt == MAX_ATTEMPTS:
-            break
-        time.sleep(RETRY_PAUSE * attempt)
+        time.sleep(pause)
+    BREAKER.record(success=not outcome.retryable)  # any clear answer, even a rejection, means the provider is up
     return outcome
 
 
