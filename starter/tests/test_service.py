@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from provider import mock_provider
 from tests.helpers import assert_envelope
 
 PC, LLP = "27BRKN2014PC481", "33DNBR2017LL219"
@@ -69,7 +70,7 @@ def test_friday_night_replayed_from_the_log(service, monkeypatch):
         if found := re.match(r"2026-11-27 .* org=org_sorrel submission_id=(\S+) registration_number=(\S+)", line):
             numbers[found[1]] = found[2]
             current = found[2]
-        elif line.startswith("2026-11-27 0") and (reply := re.search(r"source_reply http=(\d+) .*? body=(.*)", line)):
+        elif reply := re.match(r"2026-11-27 0.* source_reply http=(\d+) .*? body=(.*)", line):
             replies[current] = httpx.Response(int(reply[1]), text=reply[2])  # retries got the same reply each time
     fake_provider(monkeypatch, lambda request: replies[json.loads(request.content)["brn"]])
     final = Counter()
@@ -128,6 +129,15 @@ def test_an_error_is_not_remembered(service, provider):
     provider.post("/_mode/normal")
     assert_envelope(screen(service), http_status=200, error_code=None, billed=True)
     assert len(charges(service)) == 1
+
+
+def test_a_submission_can_succeed_after_a_register_error_clears(service, monkeypatch):
+    """The provider replays by X-Call-Id, failures included, so a retry after a failure needs a new one."""
+    broken, fixed = mock_provider.record_for(REGISTER_ERROR), mock_provider.record_for(PC)
+    monkeypatch.setattr(mock_provider, "record_for", lambda reg: broken)
+    assert_envelope(screen(service), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    monkeypatch.setattr(mock_provider, "record_for", lambda reg: fixed)
+    assert_envelope(screen(service), http_status=200, error_code=None, billed=True)
 
 
 def test_customers_do_not_share_submission_ids_and_no_id_means_a_new_check(service):
