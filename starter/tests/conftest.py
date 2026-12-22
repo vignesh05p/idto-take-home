@@ -8,6 +8,7 @@ sys.dont_write_bytecode = True
 
 from provider import mock_provider
 from service import app as service_app
+from wrapper.state import SubmissionStore
 
 
 @pytest.fixture
@@ -22,6 +23,8 @@ def service(provider, monkeypatch):
     monkeypatch.setattr(service_app, "http", provider)
     monkeypatch.setattr(service_app, "PROVIDER_URL", "http://provider")
     service_app.LEDGER.clear()
+    # raising=False: the original service has no SUBMISSIONS, and the regression tests must run on it too.
+    monkeypatch.setattr(service_app, "SUBMISSIONS", SubmissionStore(), raising=False)
     return TestClient(service_app.app, raise_server_exceptions=False)
 
 
