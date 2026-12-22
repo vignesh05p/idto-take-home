@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from provider import mock_provider
+from service import app as service_app
 from tests.helpers import assert_envelope
 
 PC, LLP = "27BRKN2014PC481", "33DNBR2017LL219"
@@ -140,6 +141,14 @@ def test_a_submission_can_succeed_after_a_register_error_clears(service, monkeyp
     assert_envelope(screen(service), http_status=200, error_code=None, billed=True)
 
 
+def test_retrying_a_broken_reply_is_not_billed_to_us_twice(service, provider):
+    provider.post("/_mode/malformed")  # the provider bills this lookup, but we can't read its answer
+    assert_envelope(screen(service), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    provider.post("/_mode/normal")
+    assert_envelope(screen(service), http_status=200, error_code=None, billed=True)
+    assert provider.get("/_usage").json()["billable_calls"] == 1
+
+
 def test_customers_do_not_share_submission_ids_and_no_id_means_a_new_check(service):
     for headers in (SUB, {**SUB, "X-Org-Id": "org_other"}, ORG, ORG):
         assert_envelope(screen(service, headers=headers), http_status=200, error_code=None, billed=True)
@@ -156,6 +165,13 @@ def test_logs_hold_no_number_name_or_provider_body(service, caplog, number):
     for secret in ("TEST DIRECTOR", "QUORVIN", '"state"', "HaldenCorporateData"):
         assert secret not in ours
     assert not re.search(r"\d{2}[A-Z]{4}\d{4}[A-Z]{2}\d{3}", ours, re.IGNORECASE)
+
+
+def test_access_log_masks_a_number_put_in_the_url(service, caplog):
+    caplog.set_level(logging.INFO)
+    # Exactly how uvicorn writes its access log.
+    logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "127.0.0.1", "GET", f"/x?n={PC}", "1.1", 404)
+    assert "/x?n=27**********481" in caplog.text and PC not in caplog.text
 
 
 # ---------------------------------------------------------------- the rest of the error table
@@ -192,6 +208,10 @@ def test_no_answer_from_the_provider_is_a_defined_error_and_free(service, monkey
     fake_provider(monkeypatch, fail)
     assert_envelope(screen(service), http_status=http_status, error_code=error_code, billed=False)
     assert charges(service) == []
+
+
+def test_we_give_up_on_a_silent_provider_after_seconds_not_minutes():
+    assert service_app.http.timeout.read == service_app.http.timeout.connect == 3.5  # was 45
 
 
 def test_a_bug_in_our_code_is_an_envelope_free_and_leaks_nothing(service, monkeypatch, caplog):
