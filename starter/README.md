@@ -45,7 +45,7 @@ wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back
 | `wrapper/state.py` | What we remember: the ledger, submission ids and the circuit breaker. |
 | `wrapper/privacy.py` | Masking, the log filter and the keyed hash. |
 | `docs/API.md` | The guide for a developer at a customer. |
-| `tests/test_wrapper.py` | 109 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
+| `tests/test_wrapper.py` | 116 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
 | `service/app.py` | The current service (unchanged so far; Part 3). |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
@@ -133,15 +133,71 @@ random value when there is no submission id. All attempts of one lookup share it
 
 | Where data could leak | What we do |
 |---|---|
-| Logs | Event names, ids, the *masked* number, status and timing. Never the full number, a name, `purpose` or the provider's body. A filter on our logger also masks numbers that customers put inside their own ids. |
+| Logs | Event names, ids, the *masked* number, status and timing. Never the full number, a name, `purpose` or the provider's body. A filter on our logger and the server's access log also masks numbers that customers put inside their own ids or a URL. |
 | Crash reports | The server would print the exception text, which can hold request data. `guard` logs only its type, file and line. |
 | Memory | Submission ids are remembered with a keyed hash of the body, not the number or `purpose`. A stored result holds the masked number and the company's public details. |
 | The provider | Gets only the number and a hash. Never `purpose`, the org or the submission id. |
 | Caches | Every response has `Cache-Control: no-store`. |
 | Error messages | Say what kind of problem it was, never repeat the input. |
 
-Not covered here: `X-Org-Id` is trusted as sent, as the brief defines it. In production an API key or login must prove who
-the caller is, or anyone could read another customer's billing.
+### Security
+
+I attacked the running wrapper on 22 Dec, wrote a failing test for each problem, then fixed it.
+
+| Attack | Before | Now |
+|---|---|---|
+| Provider sends an endless reply | 4.9 GB of memory | Cut off at 64 KB; memory stays near 50 MB |
+| Customer sends a 200 MB body | 814 MB of memory | 400 above 16 KB; memory stays near 50 MB |
+| Id with fake log fields, line breaks or terminal codes | Written into the log as is | Quoted and escaped; ids have at most 200 characters |
+| Registration number put in a URL | In the access log in full | Masked |
+| Slow provider and 60 requests from one customer | Others waited 10.6 s even for `/v1/billing` | `/v1/billing` needs no worker thread. Time spent queueing counts in the 11 s, and a request that is already too late never reaches the provider |
+
+SQL injection does not apply: there is no database, shell command or `eval`. `pip-audit` found no known
+vulnerabilities in the pinned packages, and `bandit` reported nothing in `wrapper/`.
+
+**Needed before real production, and not built here:**
+- **Login.** `X-Org-Id` is trusted as sent, as the brief defines it. An API key must prove who the caller is, or anyone could
+  read another customer's billing or spend their money. This is the biggest gap.
+- **A request limit per customer**, at the gateway, so that one customer can't use up every worker.
+- **HTTPS** in front of the wrapper, and an `https://` `PROVIDER_URL`.
+
+### Capacity and scaling
+
+Measured on a 12-core laptop with the mock (0.04 to 0.25 s per answer), so a guide and not a promise:
+
+| Setup | Requests per second | Typical time |
+|---|---|---|
+| 1 process, 40 customers at once | about 210 | 0.19 s |
+| 1 process, 400 customers at once | about 300 | 1.7 s, mostly queueing |
+| 4 processes, 200 customers at once | about 900 | 0.22 s |
+
+Raising the worker threads from 40 to 100 or 200 did not help: Python spends more CPU on each provider call. More
+processes do help, but **today the wrapper must run as one process**, because charges and submission ids live in its memory.
+Two processes would not see each other's ids and could charge twice.
+
+**The next step is PostgreSQL** (a design, not built):
+
+```sql
+CREATE TABLE submissions (
+  org_id text, submission_id text,
+  fingerprint text NOT NULL,          -- keyed hash, never the number
+  result jsonb,                       -- NULL while the lookup is running
+  lease_until timestamptz NOT NULL,   -- a crashed process loses its claim
+  PRIMARY KEY (org_id, submission_id) -- the database itself refuses a second claim
+);
+CREATE TABLE charges (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  org_id text NOT NULL, submission_id text, error_code text,
+  amount numeric(10,2) NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX one_charge_per_submission ON charges (org_id, submission_id) WHERE submission_id IS NOT NULL;
+CREATE INDEX charges_by_org ON charges (org_id, id);  -- the billing query
+```
+
+- Claim an id with `INSERT ... ON CONFLICT DO NOTHING`. Save the charge and the result in one transaction.
+- Never hold a connection or a transaction open while waiting for the provider; use a small connection pool.
+- Always pass values as parameters (`WHERE org_id = $1`), never build SQL from text: that is what stops SQL injection.
+- Give the app's database user only the rights it needs: it may add and read charges, never change or delete them.
 
 ## Provider docs vs. what the mock does
 
@@ -177,6 +233,7 @@ requests with one submission id gave 1 charge, 29 replays and 1 provider bill.
 | Setup, reading the brief, probing the mock | 21 Dec, morning | 17:49 IST | |
 | 1 Wrapper | 21 Dec, 17:49 IST | 17:56 IST | 6 commits, AI-assisted |
 | 4 Reliability, 6a API doc, cleanup | 22 Dec, 15:05 IST | 15:10 IST | AI-assisted |
+| Security review and capacity test | 22 Dec, 15:32 IST | 15:39 IST | AI-assisted |
 
 ## What's left
 

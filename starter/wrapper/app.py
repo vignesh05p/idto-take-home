@@ -20,9 +20,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException
+from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 from common.envelope import SUCCESS_CODES, envelope
-from wrapper.privacy import REG_NUMBER, mask, mask_log_line, private_hash
+from wrapper.privacy import REG_NUMBER, mask, mask_log_values, private_hash
 from wrapper.registry import TIMED_OUT, UNAVAILABLE, Outcome, map_reply
 from wrapper.state import CircuitBreaker, Ledger, SubmissionStore
 
@@ -35,6 +36,10 @@ TOTAL_BUDGET = 11.0  # the whole request, including any wait for a duplicate in 
 MAX_ATTEMPTS = 3
 RETRY_PAUSE = 0.2  # times the attempt number
 MIN_ATTEMPT = 1.0  # the provider answers in under 1 s; a shorter attempt could fail even when it is healthy
+
+MAX_BODY = 16 * 1024  # bytes; a real request is under 1 KB
+MAX_REPLY = 64 * 1024  # bytes; a real reply is under 1 KB
+MAX_ID = 200  # characters
 
 MESSAGES = {
     None: "Company found.",
@@ -49,16 +54,18 @@ MESSAGES = {
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("wrapper")
-log.addFilter(mask_log_line)
+for logger in (log, logging.getLogger("uvicorn.access")):  # the second one is the server's log of every URL
+    logger.addFilter(mask_log_values)
 
 app = FastAPI(title="Registry validation API")
+app.add_middleware(RequestBodyLimitMiddleware, max_body_size=MAX_BODY)  # added before guard(), so it runs inside it
 http = httpx.Client()  # one pooled client for every provider call; tests replace it
 LEDGER = Ledger()
 SUBMISSIONS = SubmissionStore()
 BREAKER = CircuitBreaker(threshold=5, cooldown=10.0)
 
-OrgId = Annotated[str, Header(min_length=1)]  # X-Org-Id, required and non-empty
-SubmissionId = Annotated[str | None, Header(min_length=1)]  # X-Submission-Id, optional; if sent, non-empty
+OrgId = Annotated[str, Header(min_length=1, max_length=MAX_ID)]  # X-Org-Id, required
+SubmissionId = Annotated[str | None, Header(min_length=1, max_length=MAX_ID)]  # X-Submission-Id, optional
 
 
 class ValidateRequest(BaseModel):
@@ -76,8 +83,11 @@ def error(code: str, message: str | None = None) -> JSONResponse:
 async def guard(request: Request, call_next) -> Response:
     """Last line of defence around every request. A bug becomes our envelope, and we log only where it happened: the
     server would otherwise print the exception text, which can hold request data. Nothing is cached downstream."""
+    request.state.deadline = time.monotonic() + TOTAL_BUDGET  # set here so that queueing for a thread counts too
     try:
         response = await call_next(request)
+        if response.status_code == 413:  # the body limit answers in plain text
+            response = error("MALFORMED_REQUEST", f"Invalid request: the body is larger than {MAX_BODY} bytes.")
     except Exception as exc:
         frame = exc.__traceback__
         while frame.tb_next:
@@ -95,7 +105,8 @@ def invalid_request(request: Request, exc: RequestValidationError) -> JSONRespon
     where = {str(problem["loc"][0]) for problem in exc.errors()}
     log.info("rejected reason=invalid_request where=%s", ",".join(sorted(where)))
     if "header" in where:
-        return error("MALFORMED_REQUEST", "Invalid request: X-Org-Id is required, and headers must not be empty.")
+        return error("MALFORMED_REQUEST",
+                     f"Invalid request: X-Org-Id is required, and ids must have 1 to {MAX_ID} characters.")
     return error("MALFORMED_REQUEST",
                  "Invalid request: the body must be a JSON object with registration_number as a string.")
 
@@ -130,6 +141,8 @@ def call_provider(reg: str, call_id: str, timeout: float) -> Outcome:
             status = resp.status_code
             for chunk in resp.iter_bytes():
                 content += chunk
+                if len(content) > MAX_REPLY:
+                    break  # hang up; what we have won't parse, so it counts as a broken reply
                 # httpx times each read, not the whole reply: a provider sending one byte a second never trips it.
                 if time.monotonic() - started > timeout:
                     raise httpx.ReadTimeout("reply too slow")
@@ -185,25 +198,27 @@ def look_up_and_charge(org_id: str, submission_id: str | None, reg: str,
     result = {"error_code": code, "message": MESSAGES[code], "data": data}
     response = envelope(**result)  # built first, so nothing can fail after the charge
     LEDGER.charge(org_id, submission_id, code)
-    log.info("charge_booked org=%s submission_id=%s", org_id, submission_id)
+    log.info("charge_booked org=%r submission_id=%r", org_id, submission_id)
     return response, result
 
 
+# Ids are logged with %r: quoted and escaped, so an id cannot fake a log field, a new line or a terminal code.
 @app.post("/v1/validate")
-def validate(body: ValidateRequest, x_org_id: OrgId, x_submission_id: SubmissionId = None) -> JSONResponse:
-    deadline = time.monotonic() + TOTAL_BUDGET
+def validate(request: Request, body: ValidateRequest, x_org_id: OrgId,
+             x_submission_id: SubmissionId = None) -> JSONResponse:
+    deadline = request.state.deadline
     reg = body.registration_number.strip().upper()  # normalise once; everything below uses reg
     if not REG_NUMBER.fullmatch(reg):
-        log.info("rejected org=%s submission_id=%s reason=bad_format", x_org_id, x_submission_id)
+        log.info("rejected org=%r submission_id=%r reason=bad_format", x_org_id, x_submission_id)
         return error("MALFORMED_REQUEST")
-    log.info("validate org=%s submission_id=%s reg=%s", x_org_id, x_submission_id, mask(reg))
+    log.info("validate org=%r submission_id=%r reg=%s", x_org_id, x_submission_id, mask(reg))
     if x_submission_id is None:
         return look_up_and_charge(x_org_id, None, reg, deadline)[0]
 
     key, digest = (x_org_id, x_submission_id), fingerprint(body, reg)  # key per org: customers never share results
     decision, previous = SUBMISSIONS.claim(key, digest, deadline)
     if decision != "proceed":
-        log.info("not_looked_up org=%s submission_id=%s reason=%s", x_org_id, x_submission_id, decision)
+        log.info("not_looked_up org=%r submission_id=%r reason=%s", x_org_id, x_submission_id, decision)
         return envelope(**previous, billed=False, replayed=True) if decision == "replay" else error(decision)
     result = None
     try:
@@ -214,5 +229,5 @@ def validate(body: ValidateRequest, x_org_id: OrgId, x_submission_id: Submission
 
 
 @app.get("/v1/billing")
-def billing(x_org_id: OrgId) -> dict:
+async def billing(x_org_id: OrgId) -> dict:  # async: only reads memory, so it needs no worker thread
     return LEDGER.statement(x_org_id)  # internal read: plain JSON, not the envelope

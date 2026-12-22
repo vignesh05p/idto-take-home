@@ -20,11 +20,12 @@ def mask(reg: str) -> str:
     return reg[:2] + "*" * (len(reg) - 5) + reg[-3:]
 
 
-def mask_log_line(record: logging.LogRecord) -> bool:
-    """Logging filter. Customers choose their own ids, so an id can contain a registration number: mask it here,
-    once, for every line, instead of trusting each log call to remember."""
-    record.msg = REG_NUMBER_ANY_CASE.sub(lambda found: mask(found[0]), record.getMessage())
-    record.args = None  # already merged into msg
+def mask_log_values(record: logging.LogRecord) -> bool:
+    """Logging filter. Customers choose their own ids and URLs, so either can contain a registration number: mask it
+    here, once, for every line, instead of trusting each log call to remember."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(REG_NUMBER_ANY_CASE.sub(lambda found: mask(found[0]), value) if isinstance(value, str)
+                            else value for value in record.args)
     return True  # keep the line
 
 

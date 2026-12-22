@@ -53,9 +53,11 @@ curl -s http://localhost:8001/v1/validate \
 | `X-Submission-Id` | no, but recommended | Your own id for this check. See [Submission ids](#submission-ids-safe-repeats). |
 | `Content-Type` | yes | `application/json` |
 
-A header that is sent but empty is rejected.
+Ids can have up to 200 characters. A header that is sent but empty is rejected.
 
 ### Body
+
+A JSON object of at most 16 KB.
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|

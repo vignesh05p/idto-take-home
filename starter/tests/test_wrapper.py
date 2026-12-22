@@ -9,6 +9,7 @@ import time
 
 import httpx
 import pytest
+from anyio.to_thread import current_default_thread_limiter
 from fastapi.testclient import TestClient
 
 from tests.helpers import assert_envelope
@@ -672,3 +673,64 @@ def test_breaker_does_not_block_replays(wrapper, wrapper_module, monkeypatch):
     validate(wrapper, PC, SUB)
     break_provider(wrapper, monkeypatch, wrapper_module)
     assert_envelope(validate(wrapper, PC, SUB), http_status=200, error_code=None, billed=False, replayed=True)
+
+
+# ---------------------------------------------------------------- security: limits, log injection, fairness
+def test_security_oversized_body_is_refused(wrapper, provider):
+    big = json.dumps({"registration_number": PC, "purpose": "x" * 20_000}).encode()
+    headers = {**ORG, "Content-Type": "application/json"}
+    for content in (big, iter([big])):  # with a Content-Length, and streamed without one
+        assert_envelope(wrapper.post("/v1/validate", content=content, headers=headers), http_status=400,
+                        error_code="MALFORMED_REQUEST", billed=False)
+    assert usage(provider) == 0
+
+
+@pytest.mark.parametrize("header", ["X-Org-Id", "X-Submission-Id"])
+def test_security_overlong_ids_are_refused(wrapper, header):
+    assert_envelope(validate(wrapper, PC, {**ORG, header: "a" * 201}), http_status=400,
+                    error_code="MALFORMED_REQUEST", billed=False)
+
+
+def test_security_endless_provider_reply_does_not_fill_memory(wrapper, wrapper_module, monkeypatch):
+    sent = []
+
+    def endless():
+        while len(sent) < 1000:
+            sent.append(1)
+            yield b" " * 50_000
+    fake_provider(monkeypatch, wrapper_module, lambda request: httpx.Response(200, content=endless()))
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    assert len(sent) <= 6  # two pieces per attempt, then we hang up
+
+
+def test_security_ids_cannot_forge_log_lines(wrapper, caplog):
+    caplog.set_level(logging.INFO)
+    fake = b"s1\x1b[2J\x85 org=org_victim outcome='FOUND"  # terminal codes, a line break, a quote, made-up fields
+    validate(wrapper, PC, {**ORG, "X-Submission-Id": fake})
+    assert "\x1b" not in caplog.text and "\x85" not in caplog.text
+    assert "submission_id=\"s1\\x1b[2J" in caplog.text and "outcome='FOUND\"" in caplog.text  # all inside the quotes
+
+
+def test_security_access_log_masks_a_number_put_in_the_url(wrapper, caplog):
+    caplog.set_level(logging.INFO)
+    # Exactly how uvicorn writes its access log.
+    logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "127.0.0.1", "GET", f"/v1/x?n={PC}", "1.1", 404)
+    assert "/v1/x?n=27**********481" in caplog.text and PC not in caplog.text
+
+
+def test_security_time_in_the_queue_counts_against_the_budget(wrapper, wrapper_module, monkeypatch):
+    def one_worker_thread():
+        current_default_thread_limiter().total_tokens = 1
+    gate, seen = gated_provider(monkeypatch, wrapper_module, [NO_MATCH, NO_MATCH])
+    with TestClient(wrapper_module.app) as client:  # `with` keeps one event loop, so one set of worker threads
+        client.portal.call(one_worker_thread)
+        busy, first = run_in_parallel(client, 1, json={"registration_number": PC}, headers=ORG)
+        monkeypatch.setattr(wrapper_module, "TOTAL_BUDGET", 1.2)  # for the queued request only
+        queued, second = run_in_parallel(client, 1, json={"registration_number": LLP}, headers=ORG)
+        assert charges(client)["charges"] == []  # billing still answers while every worker thread is busy
+        time.sleep(0.3)
+        gate.set()
+        busy[0].join(5), queued[0].join(5)
+    assert_envelope(first[0], http_status=200, error_code="NO_MATCH", billed=True)
+    assert_envelope(second[0], http_status=504, error_code="REGISTRY_TIMEOUT", billed=False)
+    assert len(seen) == 1  # no provider call for an answer that would come too late
