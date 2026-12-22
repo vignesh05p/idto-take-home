@@ -127,9 +127,13 @@ def provider_call_id(org_id: str, submission_id: str | None, reg: str) -> str:
 
     The org is in it because the provider remembers keys across our whole account, and two customers may share a
     submission id. The number is in it because the provider replays by key alone: a key reused with another number
-    would return the wrong company. Without a submission id nothing ties two requests together, so it is random.
+    would return the wrong company. The count of refusals is in it because the provider replays a FAILED answer too:
+    without it, a submission that failed once could never succeed. Without a submission id nothing ties two requests
+    together, so it is random.
     """
-    return uuid.uuid4().hex if submission_id is None else private_hash(org_id, submission_id, reg)
+    if submission_id is None:
+        return uuid.uuid4().hex
+    return private_hash(org_id, submission_id, reg, str(SUBMISSIONS.refusals[org_id, submission_id]))
 
 
 def call_provider(reg: str, call_id: str, timeout: float) -> Outcome:
@@ -192,6 +196,8 @@ def look_up_and_charge(org_id: str, submission_id: str | None, reg: str,
     Returns the response and, for a success, the result to remember for replays."""
     outcome = lookup(reg, provider_call_id(org_id, submission_id, reg), deadline)
     code = outcome.error_code
+    if outcome.refused and submission_id is not None:
+        SUBMISSIONS.refusals[org_id, submission_id] += 1  # the next try gets a new X-Call-Id
     if code not in SUCCESS_CODES:
         return error(code), None
     data = {"registration_number_masked": mask(reg), **outcome.entity} if outcome.entity else None

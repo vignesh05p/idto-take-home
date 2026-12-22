@@ -13,6 +13,7 @@ class Outcome:
     error_code: str | None  # None means the company was found
     entity: dict | None = None
     retryable: bool = False  # the provider is in trouble: another try may work, and is free with the same X-Call-Id
+    refused: bool = False  # the provider answered FAILED, and will replay that for this X-Call-Id: next time, a new one
 
 
 UNUSABLE = Outcome("REGISTRY_FAILURE")  # a reply we can't use; asking again would get the same one
@@ -56,7 +57,8 @@ def map_reply(status: int, content: bytes) -> Outcome:
     if not isinstance(body, dict):
         return UNUSABLE
     if body.get("state") == "FAILED":
-        return Outcome(FAILED_CODES.get(str(body.get("code")), "REGISTRY_FAILURE"))  # str(): a list can't be a key
+        code = FAILED_CODES.get(str(body.get("code")), "REGISTRY_FAILURE")  # str(): a list can't be a key
+        return Outcome(code, refused=True)
     if body.get("state") != "DONE" or "entity" not in body:
         return UNUSABLE
     if body["entity"] is None:

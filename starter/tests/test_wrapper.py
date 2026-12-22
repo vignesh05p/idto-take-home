@@ -12,6 +12,7 @@ import pytest
 from anyio.to_thread import current_default_thread_limiter
 from fastapi.testclient import TestClient
 
+from provider import mock_provider
 from tests.helpers import assert_envelope
 
 ORG = {"X-Org-Id": "org_demo"}
@@ -673,6 +674,16 @@ def test_breaker_does_not_block_replays(wrapper, wrapper_module, monkeypatch):
     validate(wrapper, PC, SUB)
     break_provider(wrapper, monkeypatch, wrapper_module)
     assert_envelope(validate(wrapper, PC, SUB), http_status=200, error_code=None, billed=False, replayed=True)
+
+
+def test_a_submission_can_succeed_after_a_register_error_clears(wrapper, monkeypatch):
+    """The provider replays by X-Call-Id, failures included, so a retry after a failure needs a new one."""
+    broken, fixed = mock_provider.record_for("27BRKN2014PC777"), mock_provider.record_for(PC)
+    monkeypatch.setattr(mock_provider, "record_for", lambda reg: broken)
+    headers = {**ORG, "X-Submission-Id": "s-1"}
+    assert_envelope(validate(wrapper, PC, headers), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    monkeypatch.setattr(mock_provider, "record_for", lambda reg: fixed)
+    assert_envelope(validate(wrapper, PC, headers), http_status=200, error_code=None, billed=True)
 
 
 # ---------------------------------------------------------------- security: limits, log injection, fairness

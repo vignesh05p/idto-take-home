@@ -6,7 +6,7 @@ endpoints in a thread pool, so requests really do run at the same time.
 
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal
 
 PRICE = Decimal("6.00")  # INR per charged validation; Decimal because floats cannot hold money exactly
@@ -45,6 +45,8 @@ class SubmissionStore:
         self._lock = threading.Lock()
         self._done: dict[tuple[str, str], tuple[str, dict]] = {}  # key -> (fingerprint, result)
         self._running: dict[tuple[str, str], tuple[threading.Event, str]] = {}  # key -> (finished, fingerprint)
+        # How often the provider answered FAILED. Needs no lock: only the request that claimed a key touches its count.
+        self.refusals: Counter[tuple[str, str]] = Counter()
 
     def claim(self, key: tuple[str, str], fingerprint: str, deadline: float) -> tuple[str, dict | None]:
         """Returns ("proceed", None), ("replay", result) or (error_code, None). After "proceed", call release().
