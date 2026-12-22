@@ -81,7 +81,7 @@ def test_friday_night_replayed_from_the_log(service, monkeypatch):
                 break
         final[response.status_code] += 1
     assert len(charges(service, "org_sorrel")) == 15
-    assert final == {200: 15, 502: 3}  # still failing: two checks during the outage, one number the register can't serve
+    assert final == {200: 15, 502: 3}  # the 3: two sent during the outage, one number the register can't serve
 
 
 # ---------------------------------------------------------------- RC4: a repeat was a new lookup and a new charge
