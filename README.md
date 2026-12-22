@@ -74,7 +74,7 @@ You need Python 3.11 or newer.
 cd starter
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-pytest                                                                    # 161 tests, no servers needed
+pytest                                                                    # 169 tests, no servers needed
 ```
 
 To see it answer, start the pretend provider and the wrapper, each in its own terminal. Run
@@ -119,11 +119,11 @@ Send it a second time: you get the same answer with `"billed":false`. Then break
 starter/
 ├── wrapper/            the new API
 │   ├── app.py          endpoints, retries and charging: start here
-│   ├── registry.py     turns any provider reply into one clear result
+│   ├── registry.py     asks the provider, turns any reply into one clear result
 │   ├── state.py        charges, submission ids, circuit breaker
 │   └── privacy.py      masking and hashing
 ├── service/app.py      the current service, fixed
-├── tests/              161 tests
+├── tests/              169 tests
 ├── docs/               the documents above
 └── common/ provider/ support/     from the starter pack, unchanged
 assets/                 the pictures on this page, each as PNG and SVG

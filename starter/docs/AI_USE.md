@@ -35,9 +35,11 @@ They set the standard, but they didn't replace checking: several of the mistakes
   tests passed; it showed up when the AI reviewed its own fix for `/screen`, and a test confirmed it (`52341aa`).
 - **A comment claimed something false.** It said an oversized reply "won't parse". My question in prompt 5 led to the test that
   disproved it (`e80efa9`).
-- **It guessed at performance.** It raised the worker threads from 40 to 200. A load test showed no gain, so that was removed.
 - **Its first notes on the ticket blamed the wrong cause.** They tied Friday's 44 charges to missing repeat protection. Rebuilding
   each request from the log showed that every wrong charge came from charging failed checks.
+
+- **Its advice to the customer was too short.** Retries after 1, 5 and 15 minutes end at 21; the log shows up to 24 minutes until
+  the next good reply. This came out when I doubted the fix and asked for a full recheck with online research.
 
 ## What I did not delegate
 

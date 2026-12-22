@@ -19,7 +19,7 @@ I'm sorry. Our service failed on some checks, and we charged you for failed atte
 **What to change on your side**
 
 - Keep the same `submission_id` when you retry.
-- Wait longer between retries, for example 1, 5 and 15 minutes. Five quick tries all hit the same interruption.
+- Wait longer between retries, for example 1, 5 and 30 minutes. Five quick tries all hit the same interruption.
 - Please run the failed checks again. SRL-7332 and SRL-7451 are one business, which the register could not return. We are following that up.
 
 We have no nightly maintenance, so you don't need to move your batch. Reply here if anything still fails.

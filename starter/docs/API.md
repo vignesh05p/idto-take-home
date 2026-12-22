@@ -144,9 +144,9 @@ retried within the first seconds, so quick repeats rarely help. Spread them out:
 | 1st | 10 seconds |
 | 2nd | 1 minute |
 | 3rd | 5 minutes |
-| 4th | 15 minutes, then flag it for a person |
+| 4th | 30 minutes, then flag it for a person |
 
-Add a few random seconds to each wait if you send many checks. A 502 that keeps coming back for one number, while
+An outage can last 30 minutes, so shorter waits may not be enough. Add a few random seconds to each wait if you send many checks. A 502 that keeps coming back for one number, while
 others work, usually means the registry cannot serve that company: stop retrying it.
 
 ## Billing

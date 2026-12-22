@@ -46,14 +46,14 @@ wrapper answers `REGISTRY_DOWN` for up to 10 seconds, even once the mock is back
 
 | Path | What it is |
 |---|---|
-| `wrapper/app.py` | The endpoints, the provider call with its retries, and the charge. Start reading at `validate()`. |
-| `wrapper/registry.py` | Turns any provider reply into one of our outcomes. Pure functions. |
+| `wrapper/app.py` | The endpoints, the retries and the charge. Start reading at `validate()`. |
+| `wrapper/registry.py` | Asks the provider once, within a time and size limit, and turns any reply into one of our outcomes. |
 | `wrapper/state.py` | What we remember: the ledger, submission ids and the circuit breaker. |
 | `wrapper/privacy.py` | Masking, the log filter and the keyed hash. |
 | `docs/API.md` | The guide for a developer at a customer. |
 | `tests/test_wrapper.py` | 119 tests through the API against the in-process mock (plus `httpx.MockTransport` for shapes and delays the mock can't produce). |
 | `service/app.py` | The current service, fixed (Part 3). The original is in commit `8ab107d`. |
-| `tests/test_service.py` | 39 tests for `/screen`, including a replay of the ticket's Friday night from the log. |
+| `tests/test_service.py` | 47 tests for `/screen`, including a replay of the ticket's Friday night from the log. |
 | `common/envelope.py`, `provider/`, `support/` | From the starter pack, unchanged. |
 
 ## How a validation flows
@@ -133,7 +133,8 @@ random value when there is no submission id. All attempts of one lookup share it
   fail one after another could queue for minutes. So a duplicate whose wait used up the time gets
   `REGISTRY_TIMEOUT`, not a fresh attempt.
 - **We time the whole reply ourselves.** httpx's timeout applies to each read, so a provider that drips one byte a
-  second would never trigger it. The cut-off can be late by one read at most.
+  second would never trigger it. The cut-off can be late by one read. One gap is left: `httpx` has
+  [no total timeout](https://github.com/encode/httpx/issues/1450), so *headers* sent one byte at a time can still take longer.
 - **No attempt starts with less than 1 second left:** it could fail even against a healthy provider.
 - **Circuit breaker:** after five failed lookups in a row (each already retried) we answer `REGISTRY_DOWN` at once, and let
   one lookup through every 10 seconds as a test. It counts lookups, not attempts, so a flaky provider that recovers on
@@ -237,20 +238,32 @@ Causes and evidence are in [docs/RCA.md](docs/RCA.md). Decisions:
 - **`/charge-log` without `X-Org-Id`** now returns the 400 envelope, which the brief accepts.
 - **The echoed `registration_number` stays in full,** because `/screen` returns it today. So a remembered result holds it in
   memory; the logs never do.
-- Unlike the wrapper, it has no limits on body, id or reply size. I kept this fix to the ticket and the brief's rules.
+- Unlike the wrapper, it has no limits on body or id size. I kept this fix to the ticket and the brief's rules.
+
+**Is there a better design?** After the fix I compared it with published practice, and attacked it with 6,000 random requests and
+replies: no wrong or double charge, no crash, nothing private in the log.
+
+| Question | Other options | Decision |
+|---|---|---|
+| When to charge? | Reserve the money first and confirm later; refund failures afterwards | **Charge last, only for a success.** A lookup has nothing to reserve, and there is no failed charge to refund |
+| How to make a repeat safe? | A database that saves the charge and the answer [in one transaction](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/) | **Better, and the next step** ([Capacity](#capacity-and-scaling)). Until then a restart forgets ids |
+| Which code for a reused id? | The [IETF draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) suggests 422, and 409 while the first request runs | **409, and wait**, because the brief says so |
+| How to read a changing provider? | Pydantic aliases | **One small reader.** With aliases, a record that mixes both field styles would pass unnoticed. Added in this pass: a separate log error for an unknown format |
+| How to survive an outage? | More retries on our side; an asynchronous batch API | **Neither yet.** AWS advises to [retry in one place](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), and the customer already does. A batch API that keeps trying for hours is the best next product for overnight work |
 
 The regression tests, on the original code and then on the fix. To repeat the first run:
 `git checkout 8ab107d -- service/app.py`, run it, then `git checkout HEAD -- service/app.py`.
 
 ```
 $ pytest -q --tb=no -k "rc1 or rc2 or rc3 or rc4 or friday or logs_hold" tests/test_service.py     # original
-FFFFFFFFFFFFFFFF                                                         [100%]
+FFFFFFFFFFFFFFFFF                                                        [100%]
 =========================== short test summary info ============================
 FAILED tests/test_service.py::test_rc1_llp_is_found_and_keeps_the_screen_date_format
 FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity0]
 FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity1]
 FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity2]
 FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[X]
+FAILED tests/test_service.py::test_rc2_a_reply_we_cannot_read_is_an_error_and_free[entity4]
 FAILED tests/test_service.py::test_rc3_register_error_is_free
 FAILED tests/test_service.py::test_friday_night_replayed_from_the_log
 FAILED tests/test_service.py::test_rc4_repeats_are_replayed_and_charged_once[27BRKN2014PC481-None]
@@ -262,15 +275,15 @@ FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[33D
 FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27BRKN2014PC310]
 FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[24VRDL2019PC777]
 FAILED tests/test_service.py::test_logs_hold_no_number_name_or_provider_body[27brkn2014pc48]
-16 failed, 23 deselected in 2.82s
+17 failed, 30 deselected, 1 warning in 2.90s
 $ pytest -q --tb=no -k "rc1 or rc2 or rc3 or rc4 or friday or logs_hold" tests/test_service.py     # fixed
-................                                                         [100%]
-16 passed, 23 deselected in 2.63s
+.................                                                        [100%]
+17 passed, 30 deselected, 1 warning in 2.86s
 ```
 
 They fail on behaviour. On the original: `assert 44 == 15` charges for Friday's replay, a 500 for an LLP, a charge after a crash,
 `billed: true` for a register error, three charges for three simultaneous repeats, and a director's name in the log.
-On the original 35 of all 39 tests fail; now all pass. Real servers, 22 Dec: `/screen` gave the
+On the original 43 of all 47 tests fail; now all pass. Real servers, 22 Dec: `/screen` gave the
 expected answer in every mock mode, `slow` ended in a 504 after 3.5 s, and no number, name or reply body was in the log.
 
 ## Assumptions
@@ -300,4 +313,4 @@ expected answer in every mock mode, `slow` ended in a 504 after 3.5 s, and no nu
 - **Before deploying:** the steps at the end of [docs/RCA.md](docs/RCA.md), including approval of the refunds.
 - **Before real production:** login, a database, and a request limit per customer ([Security](#security),
   [Capacity](#capacity-and-scaling)).
-- `/screen` could get the wrapper's size limits, or its customers could move to `/v1/validate`.
+- `/screen` could get the wrapper's body and id limits, or its customers could move to `/v1/validate`.

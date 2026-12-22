@@ -64,6 +64,7 @@ a *successful* answer got lost on its way to the customer.
 - **Provider outages.** The 503s were handled correctly: 502 to the customer, no charge. *Example: SRL-7442, L279 to L293.* It is
   an LLP too, so without the outage it would have hit RC1. **The two examples in the ticket have different causes.**
 - **The customer's retries.** Five tries within about six seconds cannot outlast a ten-minute outage, and multiplied RC2 and RC3.
+  From the first 503 to the next good reply took 22 and 24 minutes, so we advise retries that span 36.
 
 ## Also found: personal data in the log
 
@@ -79,11 +80,12 @@ Every request logged the full registration number, the director's name and the p
 | RC3 | `FAILED` is `billed: false` and not charged | `test_rc3_*` |
 | RC4 | A repeat is replayed for free, also while the first is still running | `test_rc4_*` |
 | Logs | Masked number; no name, no reply body | `test_logs_*` |
+| Late notice of RC1 | An unknown format is logged as an `ERROR` with `reason=unknown_format`; before, nothing set it apart | `test_the_log_tells_*` |
 
 `test_friday_night_replayed_from_the_log` sends the 27 Nov batch again with the logged provider replies: **44 charges before, 15
 after**: the nine that worked, plus the six LLPs, which now succeed. The other three still fail, for free.
 
-The provider timeout went from 45 to 3.5 seconds. `/screen` does not retry by itself: that can't bridge ten minutes.
+The provider timeout went from 45 to 3.5 seconds and covers the whole reply, which may hold at most 64 KB. `/screen` does not retry by itself: that can't bridge ten minutes.
 
 ## Before we close the ticket
 
@@ -95,7 +97,7 @@ The provider timeout went from 45 to 3.5 seconds. `/screen` does not retry by it
 
 ## So that it does not happen again
 
-- **Alerts:** any HTTP 500; more charges than successful checks per customer; an unknown provider format.
+- **Alerts:** any HTTP 500; more charges than successful checks per customer; the first `reason=unknown_format` in the log.
 - **A daily test call** per entity type (`PC`, `PB`, `LL`), to notice a format change before customers do.
 - **A database** with a unique key on (`org_id`, `submission_id`), so that a repeat stays free after a restart.
 - **Ask the provider:** why the format changed without notice, what happens at 02:00, and what `E214` means for the
